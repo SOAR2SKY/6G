@@ -1,0 +1,132 @@
+{
+    "duplex_mode": "TDD",
+    "tdd_pattern": "DDDSU",
+    "scs_khz": 30,
+    "bandwidth_mhz": 100,
+    "dl_bandwidth_mhz": 100,
+    "ul_bandwidth_mhz": 100,
+    "simulation_time_ms": 1000,
+    "plot_slots_per_figure": 80,
+    "export_cdf_graph": true,
+    "seed": 7,
+    "dl_mcs": 27,
+    "ul_mcs": 27,
+    "dl_mcs_table": 2,
+    "ul_mcs_table": 2,
+    "dl_layers": 4,
+    "ul_layers": 2,
+    "k0": 0,
+    "k1": 2,
+    "k2": 2,
+    "min_harq_to_dci_retx_slots": 4,
+    "min_pusch_to_dci_retx_slots": 4,
+    "min_sr_to_ul_grant_slots": 2,
+    "min_data_to_dci_us": 0,
+    "min_data_to_sr_us": 0,
+    "pdsch_processing_capability": 1,
+    "downlink_mapping_type": "A",
+    "dmrs_additional_position": "pos1",
+    "pusch_decode_processing_us": 500,
+    "ul_scheduling_mode": "GENIE",
+    "sr_resources": {
+        "sr_config_mode": "MANUAL",
+        "align_flow_id": "",
+        "resources": []
+    },
+    "sleep_mode": "GENIE",
+    "cdrx": {
+        "cdrx_config_mode": "MANUAL",
+        "drx_on_duration_timer": "ms10",
+        "drx_inactivity_timer": "ms20",
+        "drx_harq_rtt_timer_dl": 112,
+        "drx_harq_rtt_timer_ul": 112,
+        "drx_retransmission_timer_dl": "sl16",
+        "drx_retransmission_timer_ul": "sl16",
+        "drx_mac_ce_mode": "OFF",
+        "drx_mac_ce_once_per_cycle": true,
+        "drx_long_cycle": "ms160",
+        "drx_start_offset": 0,
+        "drx_slot_offset": 0,
+        "drx_short_cycle": "ms10",
+        "drx_short_cycle_timer": 2
+    },
+    "max_harq_tx": 5,
+    "dl_harq_process_count": 16,
+    "ul_harq_process_count": 16,
+    "dl_nack_prob": [
+        0.1,
+        0.01,
+        0.0,
+        0.0,
+        0.0
+    ],
+    "ul_nack_prob": [
+        0.1,
+        0.01,
+        0.0,
+        0.0,
+        0.0
+    ],
+    "overhead_ratio": {
+        "D": {
+            "dl": 0.7857142857,
+            "ul": 0.0
+        },
+        "S": {
+            "dl": 0.7,
+            "ul": 0.0
+        },
+        "U": {
+            "dl": 0.0,
+            "ul": 0.8571428571
+        },
+        "F": {
+            "dl": 0.7857142857,
+            "ul": 0.8571428571
+        }
+    },
+    "dl_flows": [
+        {
+            "id": "dl_video",
+            "periodicity_fps": 30,
+            "offset_us": 0,
+            "data_rate_kbps": 5000
+        }
+    ],
+    "ul_flows": [
+        {
+            "id": "ul_camera",
+            "periodicity_fps": 30,
+            "offset_us": 0,
+            "data_rate_kbps": 20000
+        }
+    ],
+    "ue_max_tx_power_dbm": 23,
+    "pusch_tx_required_dbm_at_max_rb": 21,
+    "pucch_tx_required_dbm_at_max_rb": 21,
+    "ue_power_model": {
+        "model": "3GPP_6GR",
+        "fr": "FR1",
+        "ue_max_dl_bandwidth_mhz": 100,
+        "ue_max_ul_bandwidth_mhz": 100,
+        "ul_profile_match_mode": "IGNORE_BW",
+        "dl_profiles": [],
+        "ul_profiles": [],
+        "profiles": []
+    },
+    "num_cases": 1000,
+    "offset_alignment": "unaligned",
+    "detail_case_start": 1,
+    "detail_case_end": 1,
+    "debug_power": false,
+    "debug_graphic": {
+        "show_bsr": true,
+        "show_tbs": true,
+        "show_arrival_detail": true,
+        "show_axis_max_tbs": true,
+        "show_drx_timers": true,
+        "show_dci_harq_id": true,
+        "show_all_harq_timers": false
+    }
+}
+

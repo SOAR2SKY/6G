@@ -1,0 +1,290 @@
+{
+  // =========================================================
+  // NR 5G Slot Simulator - Full JSONC template
+  // Runtime config must be pure JSON (.json).
+  // This file is JSONC (comments allowed) for reference.
+  // =========================================================
+
+  // -----------------------------
+  // 1) Basic radio / simulation
+  // -----------------------------
+  "duplex_mode": "TDD",            // default="TDD", values: "TDD", "FDD"
+  "tdd_pattern": "DDDSU",          // default="DDDSU", TDD only, chars: D/S/U
+  "scs_khz": 30,                    // default=30, values: 15, 30, 60, 120
+  "bandwidth_mhz": 100,             // default=100, common fallback for DL/UL, values: 20, 40, 100, 200, 400
+  "dl_bandwidth_mhz": 100,          // default=bandwidth_mhz, values: 20, 40, 100, 200, 400
+  "ul_bandwidth_mhz": 100,          // default=bandwidth_mhz, values: 20, 40, 100, 200, 400
+  "simulation_time_ms": 1000,       // default=1000, >0
+  "plot_slots_per_figure": 80,      // default=80, <=0 means single full-range figure
+  "export_cdf_graph": true,         // default=true, export CDF summary PNG (burst latency + UE average power)
+  "seed": 7,                        // default=7, random seed
+
+  // Optional compatibility duration field (used only when simulation_time_ms is not set)
+  // "num_slots": 2000,             // default=ceil(1000/slot_length_ms)
+
+  // Supported BW/SCS pairs (applies independently to DL and UL):
+  // (20,15) (20,30) (20,60)
+  // (40,15) (40,30) (40,60)
+  // (100,30) (100,60) (100,120)
+  // (200,30) (200,60) (200,120)
+  // (400,30) (400,60) (400,120)
+
+  // -----------------------------
+  // 2) DL/UL link adaptation
+  // -----------------------------
+  "dl_mcs": 27,                     // default=27, valid range depends on MCS table
+  "ul_mcs": 27,                     // default=27, valid range depends on MCS table
+  // MCS table meaning: 1=64QAM, 2=256QAM, 3=Low SE 64QAM
+  "dl_mcs_table": 2,                // default=2, values: 1, 2, 3
+  "ul_mcs_table": 2,                // default=2, values: 1, 2, 3
+  "dl_layers": 4,                   // default=4, >0
+  "ul_layers": 2,                   // default=2, >0
+
+  // Optional common fallback for both DL/UL tables
+  // "mcs_table": 2,                // default=2, values: 1, 2, 3 (1=64QAM, 2=256QAM, 3=Low SE 64QAM)
+
+  // -----------------------------
+  // 3) Scheduling timing controls
+  // -----------------------------
+  "k0": 0,                          // default=0, >=0, DCI->PDSCH slot offset
+  "k1": 2,                          // default=2, >=0, PDSCH->PUCCH(HARQ) slot offset
+  "k2": 2,                          // default=2, >=0, DCI->PUSCH slot offset
+  "min_harq_to_dci_retx_slots": 4,  // default=4 (GENIE/NO_CDRX), >=0. In CDRX, if omitted => ceil(drx_harq_rtt_timer_dl(symbols)/14) + 1
+  "min_pusch_to_dci_retx_slots": 4, // default=4 (GENIE/NO_CDRX), >=0. In CDRX, if omitted => ceil(drx_harq_rtt_timer_ul(symbols)/14) + 1
+  // If both min_* and drx_harq_rtt_timer_* are set in CDRX and differ, warning is printed.
+  // gNB retransmission scheduling always uses min_harq_to_dci_retx_slots / min_pusch_to_dci_retx_slots.
+
+  "min_sr_to_ul_grant_slots": 2,    // default=2, >=0, min slots from SR to UL grant DCI
+  "min_data_to_dci_us": 0,          // default=0, >=0, min time from data arrival to DCI
+  "min_data_to_sr_us": 0,           // default=0, >=0, min time from UL data arrival to SR
+
+  "pdsch_processing_capability": 1,  // default=1, values: 1, 2
+  "downlink_mapping_type": "A",      // default="A", values: "A", "B"
+  "dmrs_additional_position": "pos1", // default="pos1", values: "pos0","pos1","pos2","pos3"
+  // PDSCH processing delay is auto-computed from 38.214 N1(symbols) table
+  // using capability + mapping type + dmrs additional position + SCS(mu).
+  "pusch_decode_processing_us": 500, // default=500, >=0, added to UL burst completion
+
+  // -----------------------------
+  // 4) UL scheduling mode / SR
+  // -----------------------------
+  "ul_scheduling_mode": "GENIE",   // default="GENIE", values: "GENIE", "SR"
+
+  // sr_config_mode values:
+  // - "MANUAL": use sr_resources.resources list
+  // - "ALIGN_UL_FLOW": auto-align SR to selected UL flow timing
+  // - "ALIGN_DRX": auto-align SR to DRX on-duration timing
+  // - "ALWAYS": SR opportunity on every UL slot
+  "sr_resources": {                  // default={"sr_config_mode":"MANUAL","align_flow_id":"","resources":[]}
+    "sr_config_mode": "MANUAL",     // default="MANUAL", values: MANUAL, ALIGN_UL_FLOW, ALIGN_DRX, ALWAYS
+    "align_flow_id": "",            // default="", ALIGN_UL_FLOW: string or string list, e.g. "ul_camera" or ["ul_camera","ul_sensor"]
+    "resources": [                    // default=[]
+      // Manual SR resource example
+      // {
+      //   "id": "sr1",             // default="sr{i+1}" when omitted
+      //   "periodicity_us": 5000,    // default=unset (required in MANUAL unless using periodicity_fps)
+      //   // "periodicity_fps": 30,  // default=unset
+      //   "offset_us": 0             // default=0, >=0
+      // }
+    ]
+  },
+
+  // SR periodicity set supported in slot-based model (38.331):
+  // sl1/sl2/sl4/sl5/sl8/sl10/sl16/sl20/sl40/sl80/sl160/sl320/sl640/sl1280/sl2560/sl5120
+
+  // -----------------------------
+  // 5) Sleep Mode + CDRX
+  // -----------------------------
+  // "GENIE"   : no runtime CDRX gating; post-run sleep optimization on idle periods
+  // "CDRX"    : runtime CDRX gating/timers enabled from cdrx block
+  // "NO_CDRX" : always monitor PDCCH (no CDRX)
+  "sleep_mode": "GENIE",            // default="GENIE", values: "GENIE", "CDRX", "NO_CDRX"
+
+  "cdrx": {                          // default block shown below
+    "cdrx_config_mode": "MANUAL",   // default="MANUAL", values: "MANUAL", "ALIGN_DL_FLOW"
+    // "align_flow_id": "dl_video",  // default="", used only when cdrx_config_mode="ALIGN_DL_FLOW"
+
+    // On-duration timer input (choose one style)
+    // - drx_on_duration_timer:
+    //   * sub-ms (1/32ms): "subms4", {"subMilliSeconds":4}, or drx_on_duration_sub_ms=4
+    //   * ms enum token/value: "ms10", {"milliSeconds":"ms10"}, or drx_on_duration_ms="ms10"
+    // - Allowed sub-ms range: 1..31 (unit: 1/32 ms)
+    // - Allowed ms enum: 1,2,3,4,5,6,8,10,20,30,40,50,60,80,100,200,300,400,500,600,800,1000,1200,1600
+    "drx_on_duration_timer": "ms10", // default="ms10"
+    // "drx_on_duration_sub_ms": 4,  // default=unset, range: 1..31
+    // "drx_on_duration_ms": "ms10", // default=unset, allowed ms enum above
+
+    // drx_inactivity_timer allowed ms enum:
+    // 0,1,2,3,4,5,6,8,10,20,30,40,50,60,80,100,200,300,500,750,1280,1920,2560
+    "drx_inactivity_timer": "ms20",  // default="ms20"
+
+    // HARQ-RTT timer input unit is SYMBOL (38.331): 0..448.
+    // Simulator is slot-based, so internal effective value is ceil(symbol/14) slots.
+    "drx_harq_rtt_timer_dl": 112,    // default=112 symbols (~8 slots), range: 0..448
+    "drx_harq_rtt_timer_ul": 112,    // default=112 symbols (~8 slots), range: 0..448
+    // "drx_harq_rtt_timer_dl_symbols": 112, // optional explicit alias
+    // "drx_harq_rtt_timer_ul_symbols": 112, // optional explicit alias
+    // "harq_rtt_dl_slots": 8, // deprecated legacy slot key (converted as slots*14 symbols)
+    // "harq_rtt_ul_slots": 8, // deprecated legacy slot key (converted as slots*14 symbols)
+
+    // Retransmission timer allowed slX values (38.331):
+    // 0,1,2,4,6,8,16,24,33,40,64,80,96,112,128,160,320
+    "drx_retransmission_timer_dl": "sl16", // default="sl16"
+    "drx_retransmission_timer_ul": "sl16", // default="sl16"
+    "drx_mac_ce_mode": "OFF",       // default="OFF", values: OFF, DRX_COMMAND, LONG_DRX_COMMAND
+    "drx_mac_ce_guard_mode": "WAIT_BSR_AFTER_ON_DURATION", // default="WAIT_BSR_AFTER_ON_DURATION"
+    "drx_mac_ce_once_per_cycle": true, // default=true, if true: max 1 DRX MAC-CE scheduling per DRX cycle
+    // Current guard behavior:
+    // - after each DRX on-duration start, gNB must receive at least one BSR
+    //   before it can send DRX Command / Long DRX Command MAC-CE.
+    // - this prevents using stale BSR=0 from previous DRX cycle.
+    // Current once-per-cycle behavior:
+    // - after one DRX MAC-CE is scheduled in a DRX cycle, no additional DRX MAC-CE
+    //   will be newly scheduled until next DRX on-duration starts.
+    // - HARQ retransmission of the same MAC-CE TB may still happen if needed.
+
+    "drx_long_cycle": "ms160",      // default="ms160", integer/non-integer cycle token supported
+    "drx_start_offset": 0,           // default=0, >=0 and < drx_long_cycle (out-of-range => modulo normalize)
+    "drx_slot_offset": 0,            // default=0, integer ticks 0..31 (unit: 1/32 ms)
+    // "drx_slot_offset_ms": "1/32", // default=unset, alternative input; valid range [0,1)ms and 1/32ms aligned
+
+    "drx_short_cycle": "ms10",      // default="ms10", set "NONE"/"OFF"/"DISABLE" to disable short cycle
+    "drx_short_cycle_timer": 2       // default=2, range: 1..16 when short cycle enabled
+  },
+
+  // DRX cycle input formats:
+  // - integer token/value: "ms160", "160", 160
+  // - non-integer token/value: "100over3", "100/3", 33.333333333
+  //
+  // drx_long_cycle allowed values (38.331 + r18):
+  // - integer ms:
+  //   10, 20, 32, 40, 60, 64, 70, 80, 128, 160, 256, 320, 512, 640,
+  //   1024, 1280, 2048, 2560, 5120, 10240
+  // - non-integer ms:
+  //   1001/240, 25/6, 25/3, 1001/120, 100/9, 25/2, 40/3, 125/9, 50/3,
+  //   1001/60, 125/6, 200/9, 250/9, 100/3, 1001/30, 75/2, 125/3, 1001/24,
+  //   200/3, 1001/15, 250/3, 1001/12, 400/3
+  //
+  // drx_short_cycle allowed values (38.331 + r18):
+  // - integer ms:
+  //   2, 3, 4, 5, 6, 7, 8, 10, 14, 16, 20, 30, 32, 35, 40, 64, 80, 128,
+  //   160, 256, 320, 512, 640
+  // - non-integer ms:
+  //   1001/240, 25/6, 25/3, 1001/120, 100/9, 25/2, 40/3, 125/9, 50/3,
+  //   1001/60, 125/6, 200/9, 100/3, 1001/30, 125/3, 1001/24, 200/3
+  //
+  // Additional DRX constraints:
+  // - drx_short_cycle_timer applies only when short cycle is enabled.
+  // - drx_long_cycle must be an integer multiple of drx_short_cycle; otherwise shortDRX is disabled.
+  // - For unsupported DRX enum values, simulator prints warning and uses nearest supported value.
+
+  // -----------------------------
+  // 6) HARQ/NACK model
+  // -----------------------------
+  "max_harq_tx": 5,                  // default=5, >0
+  "dl_harq_process_count": 16,       // default=16, >0
+  "ul_harq_process_count": 16,       // default=16, >0
+
+  // Optional common fallback for both directions
+  // "harq_process_count": 16,       // default=16, >0
+
+  "dl_nack_prob": [0.10, 0.01, 0.0, 0.0, 0.0], // default=[0.10,0.01,0,0,0]
+  "ul_nack_prob": [0.10, 0.01, 0.0, 0.0, 0.0], // default=[0.10,0.01,0,0,0]
+
+  // -----------------------------
+  // 7) Slot overhead ratio
+  // -----------------------------
+  // Ratio means usable RE fraction for data on each direction/slot-type.
+  "overhead_ratio": {                 // default shown per slot type
+    "D": { "dl": 0.7857142857, "ul": 0.0 },        // default: DL=11/14, UL=0
+    "S": { "dl": 0.7, "ul": 0.0 },                 // default: DL=7/10, UL=0
+    "U": { "dl": 0.0, "ul": 0.8571428571 },        // default: DL=0, UL=12/14
+    "F": { "dl": 0.7857142857, "ul": 0.8571428571 } // default: DL=11/14, UL=12/14
+  },
+
+  // -----------------------------
+  // 8) Traffic flows
+  // -----------------------------
+  "dl_flows": [                       // default has one flow below
+    {
+      "id": "dl_video",             // default example id="dl_video"
+      "periodicity_fps": 30,          // default example=30 (exact fractional timing)
+      // "periodicity_us": "1000000/30", // default=unset (alternative)
+      "offset_us": 0,                 // default=0, >=0
+      "data_rate_kbps": 5000          // default example=5000
+    }
+  ],
+
+  "ul_flows": [                       // default has one flow below
+    {
+      "id": "ul_camera",            // default example id="ul_camera"
+      "periodicity_fps": 30,          // default example=30
+      // "periodicity_us": "1000000/30", // default=unset (alternative)
+      "offset_us": 0,                 // default=0, >=0
+      "data_rate_kbps": 20000         // default example=20000
+    }
+  ],
+
+  // -----------------------------
+  // 9) UE power
+  // -----------------------------
+  // Power fields accept numeric or arithmetic-expression strings
+  // (e.g. "100*3.2", "45*(1.6+0.3")).
+  "ue_max_tx_power_dbm": 23.0,        // default=23.0
+  "pusch_tx_required_dbm_at_max_rb": 21.0,   // default=21.0
+  "pucch_tx_required_dbm_at_max_rb": 21.0, // default=21.0
+
+  "ue_power_model": {                 // default shown
+    "model": "3GPP_6GR",             // default="3GPP_6GR"
+    "fr": "FR1",                     // default="FR1", values: FR1/FR2/FR3
+    // "tx": 2,                      // default=ul_layers (if omitted)
+    // "rx": 4,                      // default=dl_layers (if omitted)
+    "ue_max_dl_bandwidth_mhz": 100,  // default=100
+    "ue_max_ul_bandwidth_mhz": 100,  // default=100
+    "ul_profile_match_mode": "IGNORE_BW", // default="IGNORE_BW", values: SPECIFIC_BW, IGNORE_BW
+    "dl_profiles": [],               // default=[], DL power profiles (PDCCH/PDSCH/SLEEP)
+    "ul_profiles": [],               // default=[], UL power profiles (PUCCH/PUSCH tx_power_curve)
+    "profiles": []                   // default=[], optional custom profile list
+  },
+  // Built-in 3GPP_6GR profiles:
+  // - DL profiles are FR1, Rx=4, and selected by:
+  //   (ue_max_dl_bandwidth_mhz, operating_dl_bandwidth_mhz) = (100,100), (200,200), (400,400)
+  // - DL 100MHz: pdcch_only="100*1", pdcch_pdsch/pdsch_only="300*1",
+  //   sleep DEEP="1", LIGHT="20*1", MICRO="45*1"
+  // - DL 200MHz: pdcch_only="100*3.2", pdcch_pdsch/pdsch_only="300*4.6",
+  //   sleep DEEP="1", LIGHT="20*1", MICRO="45*(1.6+0.3)"
+  // - DL 400MHz: pdcch_only="100*3.2", pdcch_pdsch/pdsch_only="300*4.6",
+  //   sleep DEEP="1", LIGHT="20*1", MICRO="45*3.2"
+  // - All DL profiles share:
+  //   sleep_transition DEEP={20.0,450.0}, LIGHT={6.0,100.0}, MICRO={0.0,0.0}
+  // - UL curve selector uses user input fr (not fixed to FR1).
+  // - In IGNORE_BW mode, UL selector ignores BW keys.
+  // - Built-in UL tx_power_curve by tx:
+  //   tx=2: (0, "250.0*1.4"), (10, "340.0*1.4"), (15, "410.0*1.4"),
+  //         (20, "560.0*1.4"), (23, "700.0*1.4"), (26, "1100.0*1.4")
+  //   tx=1: (0, "250.0*1.0"), (10, "340.0*1.0"), (15, "410.0*1.0"),
+  //         (20, "560.0*1.0"), (23, "700.0*1.0"), (26, "1100.0*1.0")
+
+  // -----------------------------
+  // 10) Multi-case
+  // -----------------------------
+  "num_cases": 1000,                  // default=1000, >=1
+  "offset_alignment": "unaligned",   // default="unaligned", values: "aligned", "unaligned"
+  "detail_case_start": 1,             // default=1, 1-based inclusive
+  "detail_case_end": 1,               // default=1, 1-based inclusive
+
+  // -----------------------------
+  // 11) Debug output
+  // -----------------------------
+  "debug_power": false,               // default=false
+
+  "debug_graphic": {
+    "show_bsr": true,                 // default=true
+    "show_tbs": false,                // default=false
+    "show_arrival_detail": true,      // default=true
+    "show_axis_max_tbs": true,        // default=true
+    "show_drx_timers": true,          // default=true
+    "show_dci_harq_id": true,         // default=true
+    "show_all_harq_timers": false     // default=false
+  }
+}

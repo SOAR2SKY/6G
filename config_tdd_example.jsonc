@@ -1,0 +1,127 @@
+{
+  // TDD base example (runtime-equivalent of config_tdd_example.json)
+  // NOTE: This file is JSONC for readability. Use .json for direct runtime input.
+
+  // 1) Basic radio / simulation
+  "duplex_mode": "TDD",            // values: TDD, FDD
+  "tdd_pattern": "DDDSU",          // TDD slot pattern (D/S/U)
+  "scs_khz": 30,                   // values: 15, 30, 60, 120
+  "bandwidth_mhz": 100,            // common fallback BW
+  "dl_bandwidth_mhz": 100,         // DL BW
+  "ul_bandwidth_mhz": 100,         // UL BW
+  "simulation_time_ms": 1000,
+  "plot_slots_per_figure": 80,
+  "export_cdf_graph": true,        // export cdf_summary.png
+  "seed": 7,
+
+  // 2) Link adaptation
+  "dl_mcs": 27,
+  "ul_mcs": 27,
+  "dl_mcs_table": 2,               // 1=64QAM, 2=256QAM, 3=Low SE 64QAM
+  "ul_mcs_table": 2,
+  "dl_layers": 4,
+  "ul_layers": 2,
+  // "mcs_table": 2,               // optional common fallback
+
+  // 3) Scheduling timing
+  "k0": 0,
+  "k1": 2,
+  "k2": 2,
+  "min_harq_to_dci_retx_slots": 4,   // DL HARQ NACK -> DL RETX DCI minimum slots
+  "min_pusch_to_dci_retx_slots": 4,  // UL PUSCH NACK -> UL RETX DCI minimum slots
+  "min_sr_to_ul_grant_slots": 2,
+  "min_data_to_dci_us": 0,
+  "min_data_to_sr_us": 0,
+  "pdsch_processing_capability": 1, // values: 1, 2
+  "downlink_mapping_type": "A",     // values: A, B
+  "dmrs_additional_position": "pos1", // values: pos0, pos1, pos2, pos3
+  "pusch_decode_processing_us": 500,
+
+  // 4) UL scheduling/SR
+  "ul_scheduling_mode": "GENIE",   // GENIE or SR
+  "sr_resources": {
+    "sr_config_mode": "MANUAL",    // MANUAL, ALIGN_UL_FLOW, ALIGN_DRX, ALWAYS
+    "align_flow_id": "",           // used for ALIGN_UL_FLOW
+    "resources": []                 // MANUAL SR resources list
+  },
+
+  // 5) Sleep + CDRX
+  "sleep_mode": "GENIE",           // GENIE, CDRX, NO_CDRX
+  "cdrx": {
+    "cdrx_config_mode": "MANUAL",  // MANUAL, ALIGN_DL_FLOW
+    "drx_on_duration_timer": "ms10",
+    "drx_inactivity_timer": "ms20",
+    "drx_harq_rtt_timer_dl": 112,    // 0..448 symbols (internal ceil(symbol/14) slots)
+    "drx_harq_rtt_timer_ul": 112,    // 0..448 symbols (internal ceil(symbol/14) slots)
+    "drx_retransmission_timer_dl": "sl16",
+    "drx_retransmission_timer_ul": "sl16",
+    "drx_mac_ce_mode": "OFF",      // OFF, DRX_COMMAND, LONG_DRX_COMMAND
+    "drx_mac_ce_once_per_cycle": true, // default=true
+    "drx_long_cycle": "ms160",
+    "drx_start_offset": 0,
+    "drx_slot_offset": 0,
+    "drx_short_cycle": "ms10",
+    "drx_short_cycle_timer": 2
+  },
+
+  // 6) HARQ / NACK
+  "max_harq_tx": 5,
+  "dl_harq_process_count": 16,
+  "ul_harq_process_count": 16,
+  // "harq_process_count": 16,     // optional common fallback
+  "dl_nack_prob": [0.1, 0.01, 0.0, 0.0, 0.0],
+  "ul_nack_prob": [0.1, 0.01, 0.0, 0.0, 0.0],
+
+  // 7) Slot overhead
+  "overhead_ratio": {
+    "D": { "dl": 0.7857142857, "ul": 0.0 },
+    "S": { "dl": 0.7, "ul": 0.0 },
+    "U": { "dl": 0.0, "ul": 0.8571428571 },
+    "F": { "dl": 0.7857142857, "ul": 0.8571428571 }
+  },
+
+  // 8) Traffic
+  "dl_flows": [
+    { "id": "dl_video", "periodicity_fps": 30, "offset_us": 0, "data_rate_kbps": 5000 }
+  ],
+  "ul_flows": [
+    { "id": "ul_camera", "periodicity_fps": 30, "offset_us": 0, "data_rate_kbps": 20000 }
+  ],
+
+  // 9) UE power
+  "ue_max_tx_power_dbm": 23,
+  "pusch_tx_required_dbm_at_max_rb": 21,
+  "pucch_tx_required_dbm_at_max_rb": 21,
+  "ue_power_model": {
+    "model": "3GPP_6GR",
+    "fr": "FR1",
+    // "tx": 2,                    // optional, default=ul_layers
+    // "rx": 4,                    // optional, default=dl_layers
+    "ue_max_dl_bandwidth_mhz": 100,
+    "ue_max_ul_bandwidth_mhz": 100,
+    "ul_profile_match_mode": "IGNORE_BW", // SPECIFIC_BW, IGNORE_BW
+    "dl_profiles": [],
+    "ul_profiles": [],
+    "profiles": []
+  },
+
+  // 10) Multi-case
+  "num_cases": 1000,
+  "offset_alignment": "unaligned", // aligned, unaligned
+  "detail_case_start": 1,
+  "detail_case_end": 1,
+
+  // 11) Debug
+  "debug_power": false,
+  "debug_graphic": {
+    "show_bsr": true,
+    "show_tbs": true,
+    "show_arrival_detail": true,
+    "show_axis_max_tbs": true,
+    "show_drx_timers": true,
+    "show_dci_harq_id": true,
+    "show_all_harq_timers": false
+  }
+}
+
+
