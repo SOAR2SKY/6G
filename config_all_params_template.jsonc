@@ -14,6 +14,9 @@
   "bandwidth_mhz": 100,             // default=100, common fallback for DL/UL, values: 20, 40, 100, 200, 400
   "dl_bandwidth_mhz": 100,          // default=bandwidth_mhz, values: 20, 40, 100, 200, 400
   "ul_bandwidth_mhz": 100,          // default=bandwidth_mhz, values: 20, 40, 100, 200, 400
+  // Optional RB caps (per direction). If omitted, simulator uses BW-max RB from 3GPP table.
+  // "dl_max_rb": 200,              // default=unset, >=1; if > BW-max RB, warning + clamp
+  // "ul_max_rb": 120,              // default=unset, >=1; if > BW-max RB, warning + clamp
   "simulation_time_ms": 1000,       // default=1000, >0
   "plot_slots_per_figure": 80,      // default=80, <=0 means single full-range figure
   "export_cdf_graph": true,         // default=true, export CDF summary PNG (burst latency + UE average power)
@@ -93,7 +96,28 @@
   // sl1/sl2/sl4/sl5/sl8/sl10/sl16/sl20/sl40/sl80/sl160/sl320/sl640/sl1280/sl2560/sl5120
 
   // -----------------------------
-  // 5) Sleep Mode + CDRX
+  // 5) Measurement Gaps (MG)
+  // -----------------------------
+  // default: OFF (no measurement_gaps block).
+  // MG rule in simulator:
+  // - UE cannot receive or transmit any PHY signal during MG active time.
+  // - Scheduler avoids placing PDCCH/PDSCH/PUSCH/PUCCH on MG slots.
+  // - Unsupported enum values print warning and are mapped to nearest supported value.
+  "measurement_gaps": {
+    "mg_config_mode": "MANUAL",     // default="MANUAL" (currently MANUAL only)
+    "configs": [                    // default=[]
+      // {
+      //   "id": "mg1",             // default="mg{i+1}"
+      //   "gapOffset": 0,          // default=0, range: 0..159 (slot unit)
+      //   "mgl": "ms3",            // supported: ms1, ms1dot5, ms2, ms3, ms3dot5, ms4, ms5, ms5dot5, ms6, ms10, ms20
+      //   "mgrp": "ms40",          // supported: ms20, ms40, ms80, ms160
+      //   "mgta": "ms0"            // supported: ms0, ms0dot25, ms0dot5, ms0dot75 (gap start is advanced by mgta)
+      // }
+    ]
+  },
+
+  // -----------------------------
+  // 6) Sleep Mode + CDRX
   // -----------------------------
   // "GENIE"   : no runtime CDRX gating; post-run sleep optimization on idle periods
   // "CDRX"    : runtime CDRX gating/timers enabled from cdrx block
@@ -179,7 +203,7 @@
   // - For unsupported DRX enum values, simulator prints warning and uses nearest supported value.
 
   // -----------------------------
-  // 6) HARQ/NACK model
+  // 7) HARQ/NACK model
   // -----------------------------
   "max_harq_tx": 5,                  // default=5, >0
   "dl_harq_process_count": 16,       // default=16, >0
@@ -192,7 +216,7 @@
   "ul_nack_prob": [0.10, 0.01, 0.0, 0.0, 0.0], // default=[0.10,0.01,0,0,0]
 
   // -----------------------------
-  // 7) Slot overhead ratio
+  // 8) Slot overhead ratio
   // -----------------------------
   // Ratio means usable RE fraction for data on each direction/slot-type.
   "overhead_ratio": {                 // default shown per slot type
@@ -203,7 +227,7 @@
   },
 
   // -----------------------------
-  // 8) Traffic flows
+  // 9) Traffic flows
   // -----------------------------
   "dl_flows": [                       // default has one flow below
     {
@@ -226,7 +250,7 @@
   ],
 
   // -----------------------------
-  // 9) UE power
+  // 10) UE power
   // -----------------------------
   // Power fields accept numeric or arithmetic-expression strings
   // (e.g. "100*3.2", "45*(1.6+0.3")).
@@ -238,6 +262,9 @@
     "model": "3GPP_6GR",             // default="3GPP_6GR"
     "fr": "FR1",                     // default="FR1", values: FR1/FR2/FR3
     // "tx": 2,                      // default=ul_layers (if omitted)
+    // "pusch_tx": 2,                // default=ul_layers, used for UL PUSCH power profile selection
+    // "pucch_tx": 1,                // default=pusch_tx, used for UL PUCCH power profile selection
+    // Supports aliases: pusch_tx_count, pucch_tx_count
     // "rx": 4,                      // default=dl_layers (if omitted)
     "ue_max_dl_bandwidth_mhz": 100,  // default=100
     "ue_max_ul_bandwidth_mhz": 100,  // default=100
@@ -245,6 +272,12 @@
     "dl_profiles": [],               // default=[], DL power profiles (PDCCH/PDSCH/SLEEP)
     "ul_profiles": [],               // default=[], UL power profiles (PUCCH/PUSCH tx_power_curve)
     "profiles": []                   // default=[], optional custom profile list
+    // Optional MG energy table (total energy per one MG event by MGL token).
+    // If omitted, all MG energies default to 0.
+    // "measurement_gap_energy": {
+    //   "ms1": 0, "ms1dot5": 0, "ms2": 0, "ms3": 0, "ms3dot5": 0,
+    //   "ms4": 0, "ms5": 0, "ms5dot5": 0, "ms6": 0, "ms10": 0, "ms20": 0
+    // }
   },
   // Built-in 3GPP_6GR profiles:
   // - DL profiles are FR1, Rx=4, and selected by:
@@ -264,9 +297,11 @@
   //         (20, "560.0*1.4"), (23, "700.0*1.4"), (26, "1100.0*1.4")
   //   tx=1: (0, "250.0*1.0"), (10, "340.0*1.0"), (15, "410.0*1.0"),
   //         (20, "560.0*1.0"), (23, "700.0*1.0"), (26, "1100.0*1.0")
+  // - PUSCH uses pusch_tx selector, PUCCH uses pucch_tx selector.
+  //   If omitted: pusch_tx=ul_layers, pucch_tx=pusch_tx.
 
   // -----------------------------
-  // 10) Multi-case
+  // 11) Multi-case
   // -----------------------------
   "num_cases": 1000,                  // default=1000, >=1
   "offset_alignment": "unaligned",   // default="unaligned", values: "aligned", "unaligned"
@@ -274,7 +309,7 @@
   "detail_case_end": 1,               // default=1, 1-based inclusive
 
   // -----------------------------
-  // 11) Debug output
+  // 12) Debug output
   // -----------------------------
   "debug_power": false,               // default=false
 
@@ -288,3 +323,4 @@
     "show_all_harq_timers": false     // default=false
   }
 }
+

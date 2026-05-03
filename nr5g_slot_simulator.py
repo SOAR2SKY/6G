@@ -396,6 +396,48 @@ SR_PERIODICITY_SLOT_ENUM = {
     5120,
 }
 
+MEAS_GAP_MGL_MS_ENUM = {
+    Fraction(1, 1),
+    Fraction(3, 2),
+    Fraction(2, 1),
+    Fraction(3, 1),
+    Fraction(7, 2),
+    Fraction(4, 1),
+    Fraction(5, 1),
+    Fraction(11, 2),
+    Fraction(6, 1),
+    Fraction(10, 1),
+    Fraction(20, 1),
+}
+
+MEAS_GAP_MGRP_MS_ENUM = {
+    Fraction(20, 1),
+    Fraction(40, 1),
+    Fraction(80, 1),
+    Fraction(160, 1),
+}
+
+MEAS_GAP_MGTA_MS_ENUM = {
+    Fraction(0, 1),
+    Fraction(1, 4),
+    Fraction(1, 2),
+    Fraction(3, 4),
+}
+
+MEAS_GAP_MGL_CANON: Dict[Fraction, str] = {
+    Fraction(1, 1): "ms1",
+    Fraction(3, 2): "ms1dot5",
+    Fraction(2, 1): "ms2",
+    Fraction(3, 1): "ms3",
+    Fraction(7, 2): "ms3dot5",
+    Fraction(4, 1): "ms4",
+    Fraction(5, 1): "ms5",
+    Fraction(11, 2): "ms5dot5",
+    Fraction(6, 1): "ms6",
+    Fraction(10, 1): "ms10",
+    Fraction(20, 1): "ms20",
+}
+
 
 @dataclass
 class Flow:
@@ -496,6 +538,24 @@ class SRResource:
 
 
 @dataclass
+class MeasurementGapConfig:
+    mg_id: str
+    gap_offset_slots: int
+    mgl_ms: Fraction
+    mgrp_ms: Fraction
+    mgta_ms: Fraction
+    mgl_token: str
+
+
+@dataclass
+class MeasurementGapEvent:
+    mg_id: str
+    start_us: Fraction
+    end_us: Fraction
+    mgl_token: str
+
+
+@dataclass
 class CDRXConfig:
     mode: str  # NO_CDRX or CDRX
     config_mode: str  # MANUAL or ALIGN_DL_FLOW
@@ -524,6 +584,8 @@ class SlotLog:
     arrival_ul_bits: int = 0
     arrival_dl_flows: List[str] = field(default_factory=list)
     arrival_ul_flows: List[str] = field(default_factory=list)
+    mg_active: bool = False
+    mg_ids: List[str] = field(default_factory=list)
     pdcch_monitor: bool = False
     pdcch_events: List[str] = field(default_factory=list)
     pdsch_event: Optional[str] = None
@@ -622,8 +684,37 @@ class NR5GSlotSimulator:
                 f"Unsupported UL BW/SCS combination for RB table: {ul_rb_key}. "
                 "Try one of supported keys in RB_TABLE."
             )
-        self.dl_rb_count = RB_TABLE[dl_rb_key]
-        self.ul_rb_count = RB_TABLE[ul_rb_key]
+        self.dl_rb_count_bw = RB_TABLE[dl_rb_key]
+        self.ul_rb_count_bw = RB_TABLE[ul_rb_key]
+
+        dl_rb_limit_new = cfg.get("dl_max_rb", None)
+        ul_rb_limit_new = cfg.get("ul_max_rb", None)
+        dl_rb_limit_old = cfg.get("dl_rb_limit", None)
+        ul_rb_limit_old = cfg.get("ul_rb_limit", None)
+        if dl_rb_limit_new is None and dl_rb_limit_old is not None:
+            self._warn_config("dl_rb_limit is deprecated; use dl_max_rb.")
+        if ul_rb_limit_new is None and ul_rb_limit_old is not None:
+            self._warn_config("ul_rb_limit is deprecated; use ul_max_rb.")
+        if dl_rb_limit_new is not None and dl_rb_limit_old is not None:
+            self._warn_config("Both dl_max_rb and dl_rb_limit are set; using dl_max_rb.")
+        if ul_rb_limit_new is not None and ul_rb_limit_old is not None:
+            self._warn_config("Both ul_max_rb and ul_rb_limit are set; using ul_max_rb.")
+
+        dl_rb_limit_raw = dl_rb_limit_new if dl_rb_limit_new is not None else dl_rb_limit_old
+        ul_rb_limit_raw = ul_rb_limit_new if ul_rb_limit_new is not None else ul_rb_limit_old
+        self.dl_max_rb_cfg = self._parse_rb_limit(
+            dl_rb_limit_raw, "dl_max_rb", self.dl_rb_count_bw
+        )
+        self.ul_max_rb_cfg = self._parse_rb_limit(
+            ul_rb_limit_raw, "ul_max_rb", self.ul_rb_count_bw
+        )
+
+        self.dl_rb_count = (
+            int(self.dl_max_rb_cfg) if self.dl_max_rb_cfg is not None else int(self.dl_rb_count_bw)
+        )
+        self.ul_rb_count = (
+            int(self.ul_max_rb_cfg) if self.ul_max_rb_cfg is not None else int(self.ul_rb_count_bw)
+        )
         self.rb_count = self.dl_rb_count  # compatibility field
 
         sim_time_ms_cfg = cfg.get("simulation_time_ms", None)
@@ -820,6 +911,15 @@ class NR5GSlotSimulator:
         # compatibility aliases
         self.dl_min_retx = self.min_harq_to_dci_retx_slots
         self.ul_min_retx = self.min_pusch_to_dci_retx_slots
+        self.measurement_gaps: List[MeasurementGapConfig] = []
+        self.mg_events: List[MeasurementGapEvent] = []
+        self.mg_slot_active: List[bool] = [False for _ in range(self.num_slots)]
+        self.mg_slot_cfg_ids: List[List[str]] = [[] for _ in range(self.num_slots)]
+        self.mg_slot_energy: List[float] = [0.0 for _ in range(self.num_slots)]
+        self.mg_slot_power: List[float] = [0.0 for _ in range(self.num_slots)]
+        self.mg_marker_slots: set[int] = set()
+        self.measurement_gaps = self._build_measurement_gap_configs(cfg)
+        self._build_measurement_gap_timeline()
 
         self._build_drx_cycle_start_slots()
 
@@ -964,11 +1064,23 @@ class NR5GSlotSimulator:
         self.ue_power_ul_profile_id = str(
             self.ue_power_selection.get("ul_profile_id", self.ue_power_selection.get("profile_id", "default"))
         )
+        self.ue_power_ul_pusch_profile_id = str(
+            self.ue_power_selection.get("ul_pusch_profile_id", self.ue_power_ul_profile_id)
+        )
+        self.ue_power_ul_pucch_profile_id = str(
+            self.ue_power_selection.get("ul_pucch_profile_id", self.ue_power_ul_profile_id)
+        )
         self.ue_power_dl_profile_matched = bool(
             self.ue_power_selection.get("dl_matched", self.ue_power_selection.get("matched", True))
         )
         self.ue_power_ul_profile_matched = bool(
             self.ue_power_selection.get("ul_matched", self.ue_power_selection.get("matched", True))
+        )
+        self.ue_power_ul_pusch_profile_matched = bool(
+            self.ue_power_selection.get("ul_pusch_matched", self.ue_power_ul_profile_matched)
+        )
+        self.ue_power_ul_pucch_profile_matched = bool(
+            self.ue_power_selection.get("ul_pucch_matched", self.ue_power_ul_profile_matched)
         )
         self.ue_power_dl_inline_override = bool(
             self.ue_power_selection.get(
@@ -995,9 +1107,26 @@ class NR5GSlotSimulator:
             ctx_ul = dict(legacy_ctx) if isinstance(legacy_ctx, dict) else {}
         self.ue_power_profile_context_dl = dict(ctx_dl)
         self.ue_power_profile_context_ul = dict(ctx_ul)
-        self.ue_power_profile_id = f"DL:{self.ue_power_dl_profile_id}/UL:{self.ue_power_ul_profile_id}"
+        ctx_ul_pusch = self.ue_power_selection.get("context_ul_pusch")
+        ctx_ul_pucch = self.ue_power_selection.get("context_ul_pucch")
+        if not isinstance(ctx_ul_pusch, dict):
+            ctx_ul_pusch = dict(self.ue_power_profile_context_ul)
+        if not isinstance(ctx_ul_pucch, dict):
+            ctx_ul_pucch = dict(self.ue_power_profile_context_ul)
+        self.ue_power_profile_context_ul_pusch = dict(ctx_ul_pusch)
+        self.ue_power_profile_context_ul_pucch = dict(ctx_ul_pucch)
+        self.ue_power_tx = int(self.ue_power_selection.get("tx", self.ul_layers))
+        self.ue_power_pusch_tx = int(self.ue_power_selection.get("pusch_tx", self.ue_power_tx))
+        self.ue_power_pucch_tx = int(self.ue_power_selection.get("pucch_tx", self.ue_power_tx))
+        self.ue_power_profile_id = (
+            f"DL:{self.ue_power_dl_profile_id}"
+            f"/UL-PUSCH:{self.ue_power_ul_pusch_profile_id}"
+            f"/UL-PUCCH:{self.ue_power_ul_pucch_profile_id}"
+        )
         self.ue_power_profile_matched = (
-            self.ue_power_dl_profile_matched and self.ue_power_ul_profile_matched
+            self.ue_power_dl_profile_matched
+            and self.ue_power_ul_pusch_profile_matched
+            and self.ue_power_ul_pucch_profile_matched
         )
         self.ue_power_profile_inline_override = (
             self.ue_power_dl_inline_override or self.ue_power_ul_inline_override
@@ -1012,12 +1141,30 @@ class NR5GSlotSimulator:
             dl_power = {}
         if not isinstance(ul_power, dict):
             ul_power = {}
+        ul_pusch_power = self.ue_power_model.get("ul_pusch", ul_power)
+        ul_pucch_power = self.ue_power_model.get("ul_pucch", ul_power)
+        if not isinstance(ul_pusch_power, dict):
+            ul_pusch_power = ul_power
+        if not isinstance(ul_pucch_power, dict):
+            ul_pucch_power = ul_power
         self.ue_power_model_dl = dl_power
         self.ue_power_model_ul = ul_power
-        self.tx_power_curve = sorted(
-            self.ue_power_model_ul.get("tx_power_curve", []),
+        self.ue_power_model_ul_pusch = ul_pusch_power
+        self.ue_power_model_ul_pucch = ul_pucch_power
+        self.tx_power_curve_pusch = sorted(
+            self.ue_power_model_ul_pusch.get("tx_power_curve", []),
             key=lambda x: float(x["dbm"]),
         )
+        self.tx_power_curve_pucch = sorted(
+            self.ue_power_model_ul_pucch.get("tx_power_curve", []),
+            key=lambda x: float(x["dbm"]),
+        )
+        # Backward-compatible alias (legacy callers): PUSCH curve.
+        self.tx_power_curve = sorted(
+            self.ue_power_model_ul_pusch.get("tx_power_curve", []),
+            key=lambda x: float(x["dbm"]),
+        )
+        self._build_measurement_gap_timeline()
 
         self.packet_seq = 0
         self.harq_unit_seq = 0
@@ -1139,6 +1286,34 @@ class NR5GSlotSimulator:
         if m not in self.config_warnings:
             self.config_warnings.append(m)
 
+    def _parse_rb_limit(self, raw: Any, field_name: str, bw_max_rb: int) -> Optional[int]:
+        if raw is None:
+            return None
+        try:
+            v = int(raw)
+        except Exception:
+            self._warn_config(
+                f"{field_name}={raw!r} is invalid; using BW max RB={bw_max_rb}."
+            )
+            return None
+        if v < 1:
+            self._warn_config(
+                f"{field_name}={v} is invalid (must be >=1); using BW max RB={bw_max_rb}."
+            )
+            return None
+        if v > int(bw_max_rb):
+            self._warn_config(
+                f"{field_name}={v} exceeds BW max RB={bw_max_rb}; clamping to {bw_max_rb}."
+            )
+            return int(bw_max_rb)
+        return int(v)
+
+    def _rb_summary_text(self) -> str:
+        txt = f"RB DL/UL={self.dl_rb_count}/{self.ul_rb_count}"
+        if (self.dl_rb_count != self.dl_rb_count_bw) or (self.ul_rb_count != self.ul_rb_count_bw):
+            txt += f" (BW max {self.dl_rb_count_bw}/{self.ul_rb_count_bw})"
+        return txt
+
     @staticmethod
     def _nearest_int_enum(v: int, enum_set: set[int]) -> int:
         return min(enum_set, key=lambda x: (abs(int(x) - int(v)), int(x)))
@@ -1230,6 +1405,40 @@ class NR5GSlotSimulator:
             except Exception as exc:  # noqa: BLE001
                 raise SimulatorError(f"{name} must be integer-slot or slX token") from exc
         return int(v)
+
+    @staticmethod
+    def _parse_ms_fraction_token(v: Any, name: str) -> Fraction:
+        if isinstance(v, str):
+            s = v.strip().lower().replace("_", "")
+            if s.startswith("ms"):
+                s = s[2:]
+            s = s.replace("dot", ".")
+            if s.endswith("ms"):
+                s = s[:-2]
+            if not s:
+                raise SimulatorError(f"{name} must not be empty")
+            try:
+                return Fraction(s)
+            except Exception as exc:  # noqa: BLE001
+                raise SimulatorError(f"{name} invalid value: {v}") from exc
+        return NR5GSlotSimulator._to_fraction(v, name)
+
+    @staticmethod
+    def _ms_fraction_to_token(v: Fraction) -> str:
+        if v in MEAS_GAP_MGL_CANON:
+            return MEAS_GAP_MGL_CANON[v]
+        if v.denominator == 1:
+            return f"ms{v.numerator}"
+        if v.denominator == 2 and (v.numerator % 2 == 1):
+            return f"ms{v.numerator // 2}dot5"
+        if v.denominator == 4:
+            if v.numerator == 1:
+                return "ms0dot25"
+            if v.numerator == 2:
+                return "ms0dot5"
+            if v.numerator == 3:
+                return "ms0dot75"
+        return f"ms{NR5GSlotSimulator._frac_to_str(v)}"
 
     @staticmethod
     def _frac_ms_to_us(v_ms: Fraction) -> Fraction:
@@ -2182,6 +2391,194 @@ class NR5GSlotSimulator:
                     p_acc -= carry * p_den
         return slots, by_slot
 
+    def _get_measurement_gap_cfg_block(self, cfg: Dict) -> Dict[str, Any]:
+        raw = cfg.get("measurement_gaps", cfg.get("measurement_gap", {}))
+        if isinstance(raw, dict):
+            block = dict(raw)
+            if "mg_config_mode" not in block and "config_mode" in block:
+                self._warn_config(
+                    "measurement_gaps.config_mode is deprecated; use measurement_gaps.mg_config_mode."
+                )
+                block["mg_config_mode"] = block.get("config_mode")
+            if "configs" not in block and "resources" in block:
+                block["configs"] = block.get("resources")
+            if "configs" not in block:
+                block["configs"] = []
+            if not isinstance(block.get("configs"), list):
+                self._warn_config("measurement_gaps.configs must be a list; treating as empty list.")
+                block["configs"] = []
+            return block
+
+        if isinstance(raw, list):
+            return {
+                "mg_config_mode": cfg.get("mg_config_mode", "MANUAL"),
+                "configs": raw,
+            }
+        return {
+            "mg_config_mode": cfg.get("mg_config_mode", "MANUAL"),
+            "configs": [],
+        }
+
+    def _build_measurement_gap_configs(self, cfg: Dict) -> List[MeasurementGapConfig]:
+        block = self._get_measurement_gap_cfg_block(cfg)
+        mode = str(block.get("mg_config_mode", "MANUAL")).strip().upper()
+        if mode != "MANUAL":
+            self._warn_config(
+                f"measurement_gaps.mg_config_mode={mode} is unsupported; using MANUAL."
+            )
+        raw_cfgs = block.get("configs", [])
+        if not isinstance(raw_cfgs, list):
+            raw_cfgs = []
+
+        out: List[MeasurementGapConfig] = []
+        used_ids: set[str] = set()
+        for i, item in enumerate(raw_cfgs):
+            if not isinstance(item, dict):
+                continue
+            mg_id = str(item.get("id", f"mg{i+1}")).strip() or f"mg{i+1}"
+            base = mg_id
+            suffix = 2
+            while mg_id in used_ids:
+                mg_id = f"{base}_{suffix}"
+                suffix += 1
+            used_ids.add(mg_id)
+
+            gap_offset = int(item.get("gapOffset", item.get("gap_offset", 0)))
+            if gap_offset < 0:
+                self._warn_config(f"MG[{mg_id}] gapOffset={gap_offset} is <0; using 0.")
+                gap_offset = 0
+            if gap_offset > 159:
+                self._warn_config(f"MG[{mg_id}] gapOffset={gap_offset} is >159; using 159.")
+                gap_offset = 159
+
+            mgl_raw = item.get("mgl", "ms3")
+            mgrp_raw = item.get("mgrp", "ms40")
+            mgta_raw = item.get("mgta", "ms0")
+
+            mgl = self._parse_ms_fraction_token(mgl_raw, f"MG[{mg_id}].mgl")
+            if mgl not in MEAS_GAP_MGL_MS_ENUM:
+                chosen = self._nearest_fraction_enum(mgl, MEAS_GAP_MGL_MS_ENUM)
+                self._warn_config(
+                    f"MG[{mg_id}] mgl={self._ms_fraction_to_token(mgl)} is unsupported by 38.331; "
+                    f"using nearest {self._ms_fraction_to_token(chosen)}."
+                )
+                mgl = chosen
+
+            mgrp = self._parse_ms_fraction_token(mgrp_raw, f"MG[{mg_id}].mgrp")
+            if mgrp not in MEAS_GAP_MGRP_MS_ENUM:
+                chosen = self._nearest_fraction_enum(mgrp, MEAS_GAP_MGRP_MS_ENUM)
+                self._warn_config(
+                    f"MG[{mg_id}] mgrp={self._ms_fraction_to_token(mgrp)} is unsupported by 38.331; "
+                    f"using nearest {self._ms_fraction_to_token(chosen)}."
+                )
+                mgrp = chosen
+
+            mgta = self._parse_ms_fraction_token(mgta_raw, f"MG[{mg_id}].mgta")
+            if mgta not in MEAS_GAP_MGTA_MS_ENUM:
+                chosen = self._nearest_fraction_enum(mgta, MEAS_GAP_MGTA_MS_ENUM)
+                self._warn_config(
+                    f"MG[{mg_id}] mgta={self._ms_fraction_to_token(mgta)} is unsupported by 38.331; "
+                    f"using nearest {self._ms_fraction_to_token(chosen)}."
+                )
+                mgta = chosen
+
+            out.append(
+                MeasurementGapConfig(
+                    mg_id=mg_id,
+                    gap_offset_slots=gap_offset,
+                    mgl_ms=mgl,
+                    mgrp_ms=mgrp,
+                    mgta_ms=mgta,
+                    mgl_token=self._ms_fraction_to_token(mgl),
+                )
+            )
+        return out
+
+    def _build_measurement_gap_timeline(self) -> None:
+        self.mg_events = []
+        self.mg_slot_active = [False for _ in range(self.num_slots)]
+        self.mg_slot_cfg_ids = [[] for _ in range(self.num_slots)]
+        self.mg_slot_energy = [0.0 for _ in range(self.num_slots)]
+        self.mg_slot_power = [0.0 for _ in range(self.num_slots)]
+        self.mg_marker_slots = set()
+
+        if not self.measurement_gaps:
+            return
+
+        sim_end_us = Fraction(self.num_slots * self.slot_length_us, 1)
+        slot_us = Fraction(self.slot_length_us, 1)
+        dl_model = getattr(self, "ue_power_model_dl", {})
+        if not isinstance(dl_model, dict):
+            dl_model = {}
+        mg_energy_map = dl_model.get("measurement_gap_energy", {})
+        if not isinstance(mg_energy_map, dict):
+            mg_energy_map = {}
+
+        for mg in self.measurement_gaps:
+            period_us = self._frac_ms_to_us(mg.mgrp_ms)
+            mgl_us = self._frac_ms_to_us(mg.mgl_ms)
+            mgta_us = self._frac_ms_to_us(mg.mgta_ms)
+            if period_us <= 0 or mgl_us <= 0:
+                continue
+            e_total = self._to_float_expr(
+                mg_energy_map.get(mg.mgl_token, 0.0),
+                f"ue_power_model.dl.measurement_gap_energy.{mg.mgl_token}",
+                0.0,
+            )
+            p_gap = 0.0
+            mgl_ms = float(mg.mgl_ms)
+            if mgl_ms > 1e-12:
+                p_gap = float(e_total) / mgl_ms
+
+            start_us = Fraction(mg.gap_offset_slots * self.slot_length_us, 1) - mgta_us
+            guard = 0
+            while start_us < sim_end_us and guard < (self.num_slots * 4 + 1024):
+                end_us = start_us + mgl_us
+                if end_us > 0:
+                    ev = MeasurementGapEvent(
+                        mg_id=mg.mg_id,
+                        start_us=start_us,
+                        end_us=end_us,
+                        mgl_token=mg.mgl_token,
+                    )
+                    self.mg_events.append(ev)
+
+                    marker_slot = int(math.floor(float(max(Fraction(0, 1), start_us) / slot_us)))
+                    if 0 <= marker_slot < self.num_slots:
+                        self.mg_marker_slots.add(marker_slot)
+
+                    s0 = int(math.floor(float(max(Fraction(0, 1), start_us) / slot_us)))
+                    s1 = int(
+                        math.ceil(
+                            float(min(sim_end_us, end_us) / slot_us)
+                        )
+                    )
+                    s0 = max(0, s0)
+                    s1 = min(self.num_slots, s1)
+
+                    for s in range(s0, s1):
+                        ss = Fraction(s * self.slot_length_us, 1)
+                        se = ss + slot_us
+                        ov = max(Fraction(0, 1), min(se, end_us) - max(ss, start_us))
+                        if ov <= 0:
+                            continue
+                        self.mg_slot_active[s] = True
+                        if mg.mg_id not in self.mg_slot_cfg_ids[s]:
+                            self.mg_slot_cfg_ids[s].append(mg.mg_id)
+                        ov_ms = float(ov) / 1000.0
+                        self.mg_slot_energy[s] += p_gap * ov_ms
+                start_us += period_us
+                guard += 1
+
+        if self.slot_length_ms > 0.0:
+            for s in range(self.num_slots):
+                self.mg_slot_power[s] = self.mg_slot_energy[s] / self.slot_length_ms
+
+    def _is_measurement_gap_slot(self, slot_idx: int) -> bool:
+        if slot_idx < 0 or slot_idx >= self.num_slots:
+            return False
+        return bool(self.mg_slot_active[slot_idx])
+
     def _alloc_bsr_packet(self, report_bits: int) -> Optional[HarqPacket]:
         unit_id = self._new_harq_unit_id()
         proc_id = self._alloc_harq_process("UL", unit_id)
@@ -2414,6 +2811,17 @@ class NR5GSlotSimulator:
             "dl.base.sleep_transition.MICRO.energy",
             0.0,
         )
+        mg_energy_out: Dict[str, float] = {}
+        mg_base = base.get("measurement_gap_energy", {})
+        if not isinstance(mg_base, dict):
+            mg_base = {}
+        for frac_v, tok in MEAS_GAP_MGL_CANON.items():
+            _ = frac_v
+            mg_energy_out[tok] = self._to_float_expr(
+                mg_base.get(tok, 0.0),
+                f"dl.base.measurement_gap_energy.{tok}",
+                0.0,
+            )
         out = {
             "pdcch_only": b_pdcch,
             "pdcch_pdsch": b_pdcch_pdsch,
@@ -2437,6 +2845,7 @@ class NR5GSlotSimulator:
                     "energy": b_tr_micro_e,
                 },
             },
+            "measurement_gap_energy": mg_energy_out,
         }
         if not isinstance(src, dict):
             return out
@@ -2483,6 +2892,32 @@ class NR5GSlotSimulator:
                             f"dl.sleep_transition.{k}.energy",
                             out["sleep_transition"][k]["energy"],
                         )
+        mg_cfg = src.get("measurement_gap_energy")
+        if isinstance(mg_cfg, dict):
+            for k, v in mg_cfg.items():
+                try:
+                    frac_key = self._parse_ms_fraction_token(k, f"dl.measurement_gap_energy.{k}")
+                except Exception:
+                    self._warn_config(
+                        f"dl.measurement_gap_energy key {k!r} is invalid; entry is ignored."
+                    )
+                    continue
+                key = self._ms_fraction_to_token(frac_key)
+                if key not in out["measurement_gap_energy"]:
+                    nearest = self._nearest_fraction_enum(
+                        frac_key,
+                        MEAS_GAP_MGL_MS_ENUM,
+                    )
+                    key = self._ms_fraction_to_token(nearest)
+                    self._warn_config(
+                        f"dl.measurement_gap_energy.{k} is unsupported; "
+                        f"using nearest {key}."
+                    )
+                out["measurement_gap_energy"][key] = self._to_float_expr(
+                    v,
+                    f"dl.measurement_gap_energy.{key}",
+                    out["measurement_gap_energy"][key],
+                )
         return out
 
     def _normalize_ue_power_values_ul(self, src: Any, base: Dict[str, Any]) -> Dict[str, Any]:
@@ -2715,6 +3150,24 @@ class NR5GSlotSimulator:
         if rx <= 0:
             self._warn_config(f"ue_power_model.rx={rx} is invalid; using DL layers.")
             rx = self.dl_layers
+        pusch_tx = _read_int(
+            ["pusch_tx", "pusch_tx_count", "pusch_tx_layers", "pusch_layers"],
+            self.ul_layers,
+        )
+        pucch_tx = _read_int(
+            ["pucch_tx", "pucch_tx_count", "pucch_tx_layers", "pucch_layers"],
+            pusch_tx,
+        )
+        if pusch_tx <= 0:
+            self._warn_config(
+                f"ue_power_model.pusch_tx={pusch_tx} is invalid; using ul_layers={self.ul_layers}."
+            )
+            pusch_tx = self.ul_layers
+        if pucch_tx <= 0:
+            self._warn_config(
+                f"ue_power_model.pucch_tx={pucch_tx} is invalid; using pusch_tx={pusch_tx}."
+            )
+            pucch_tx = pusch_tx
 
         ctx_common = {
             "duplex_mode": self.duplex_mode,
@@ -2767,7 +3220,7 @@ class NR5GSlotSimulator:
                 ul_match_mode = "IGNORE_BW"
 
         if ul_match_mode == "IGNORE_BW":
-            ctx_ul_match = {
+            ctx_ul_match_base = {
                 k: v
                 for k, v in ctx_ul.items()
                 if k
@@ -2779,7 +3232,11 @@ class NR5GSlotSimulator:
                 }
             }
         else:  # SPECIFIC_BW
-            ctx_ul_match = dict(ctx_ul)
+            ctx_ul_match_base = dict(ctx_ul)
+        ctx_ul_match_pusch = dict(ctx_ul_match_base)
+        ctx_ul_match_pusch["tx"] = int(pusch_tx)
+        ctx_ul_match_pucch = dict(ctx_ul_match_base)
+        ctx_ul_match_pucch["tx"] = int(pucch_tx)
 
         builtin_profiles_dl: List[Dict[str, Any]] = []
         builtin_profiles_ul: List[Dict[str, Any]] = []
@@ -2978,7 +3435,16 @@ class NR5GSlotSimulator:
             return selected_local, True
 
         selected_dl, matched_dl = _select_profile(candidates_dl, ctx_dl, "DL")
-        selected_ul, matched_ul = _select_profile(candidates_ul, ctx_ul_match, "UL")
+        selected_ul_pusch, matched_ul_pusch = _select_profile(
+            candidates_ul,
+            ctx_ul_match_pusch,
+            "UL(PUSCH)",
+        )
+        selected_ul_pucch, matched_ul_pucch = _select_profile(
+            candidates_ul,
+            ctx_ul_match_pucch,
+            "UL(PUCCH)",
+        )
 
         def _validate_dl_power_block(block: Any, pid: str) -> Dict[str, Any]:
             if not isinstance(block, dict):
@@ -3019,15 +3485,32 @@ class NR5GSlotSimulator:
 
         # Base from selected profiles.
         dl_pid = str(selected_dl.get("id", "dl_profile"))
-        ul_pid = str(selected_ul.get("id", "ul_profile"))
+        ul_pusch_pid = str(selected_ul_pusch.get("id", "ul_pusch_profile"))
+        ul_pucch_pid = str(selected_ul_pucch.get("id", "ul_pucch_profile"))
         dl_power_block = _validate_dl_power_block(selected_dl.get("power", {}), dl_pid)
-        ul_power_block = _validate_ul_power_block(selected_ul.get("power", {}), ul_pid)
+        ul_pusch_power_block = _validate_ul_power_block(
+            selected_ul_pusch.get("power", {}),
+            ul_pusch_pid,
+        )
+        ul_pucch_power_block = _validate_ul_power_block(
+            selected_ul_pucch.get("power", {}),
+            ul_pucch_pid,
+        )
         selected_dl_power = self._normalize_ue_power_values_dl(dl_power_block, dl_power_block)
-        selected_ul_power = self._normalize_ue_power_values_ul(ul_power_block, ul_power_block)
+        selected_ul_pusch_power = self._normalize_ue_power_values_ul(
+            ul_pusch_power_block,
+            ul_pusch_power_block,
+        )
+        selected_ul_pucch_power = self._normalize_ue_power_values_ul(
+            ul_pucch_power_block,
+            ul_pucch_power_block,
+        )
 
         # Top-level inline keys (legacy + new directional blocks).
         dl_inline_src: Dict[str, Any] = {}
         ul_inline_src: Dict[str, Any] = {}
+        ul_pusch_inline_src: Dict[str, Any] = {}
+        ul_pucch_inline_src: Dict[str, Any] = {}
 
         dl_block = src.get("dl_power", src.get("downlink_power"))
         if isinstance(dl_block, dict):
@@ -3035,28 +3518,74 @@ class NR5GSlotSimulator:
         ul_block = src.get("ul_power", src.get("uplink_power"))
         if isinstance(ul_block, dict):
             ul_inline_src.update(ul_block)
+        ul_pusch_block = src.get("ul_power_pusch", src.get("pusch_power"))
+        if isinstance(ul_pusch_block, dict):
+            ul_pusch_inline_src.update(ul_pusch_block)
+        ul_pucch_block = src.get("ul_power_pucch", src.get("pucch_power"))
+        if isinstance(ul_pucch_block, dict):
+            ul_pucch_inline_src.update(ul_pucch_block)
 
-        for k in ("pdcch_only", "pdcch_pdsch", "pdsch_only", "sleep_power", "sleep_transition"):
+        for k in (
+            "pdcch_only",
+            "pdcch_pdsch",
+            "pdsch_only",
+            "sleep_power",
+            "sleep_transition",
+            "measurement_gap_energy",
+        ):
             if k in src:
                 dl_inline_src[k] = src.get(k)
         if "tx_power_curve" in src:
             ul_inline_src["tx_power_curve"] = src.get("tx_power_curve")
+        if "tx_power_curve_pusch" in src:
+            ul_pusch_inline_src["tx_power_curve"] = src.get("tx_power_curve_pusch")
+        if "tx_power_curve_pucch" in src:
+            ul_pucch_inline_src["tx_power_curve"] = src.get("tx_power_curve_pucch")
 
         dl_inline_override = len(dl_inline_src) > 0
-        ul_inline_override = len(ul_inline_src) > 0
+        ul_inline_override = (
+            len(ul_inline_src) > 0
+            or len(ul_pusch_inline_src) > 0
+            or len(ul_pucch_inline_src) > 0
+        )
         out_dl = self._normalize_ue_power_values_dl(dl_inline_src, selected_dl_power)
-        out_ul = self._normalize_ue_power_values_ul(ul_inline_src, selected_ul_power)
+        # Base UL override applies to both PUSCH/PUCCH, then directional override is layered on top.
+        ul_pusch_merged_src = dict(ul_inline_src)
+        ul_pusch_merged_src.update(ul_pusch_inline_src)
+        ul_pucch_merged_src = dict(ul_inline_src)
+        ul_pucch_merged_src.update(ul_pucch_inline_src)
+        out_ul_pusch = self._normalize_ue_power_values_ul(
+            ul_pusch_merged_src,
+            selected_ul_pusch_power,
+        )
+        out_ul_pucch = self._normalize_ue_power_values_ul(
+            ul_pucch_merged_src,
+            selected_ul_pucch_power,
+        )
 
         out = {
             "dl": out_dl,
-            "ul": out_ul,
+            # Backward-compatible UL key maps to PUSCH profile.
+            "ul": out_ul_pusch,
+            "ul_pusch": out_ul_pusch,
+            "ul_pucch": out_ul_pucch,
             # Backward-compatible flat keys.
             "pdcch_only": float(out_dl["pdcch_only"]),
             "pdcch_pdsch": float(out_dl["pdcch_pdsch"]),
             "pdsch_only": float(out_dl["pdsch_only"]),
             "tx_power_curve": [
                 {"dbm": float(p["dbm"]), "power": float(p["power"])}
-                for p in out_ul.get("tx_power_curve", [])
+                for p in out_ul_pusch.get("tx_power_curve", [])
+                if isinstance(p, dict) and ("dbm" in p) and ("power" in p)
+            ],
+            "tx_power_curve_pusch": [
+                {"dbm": float(p["dbm"]), "power": float(p["power"])}
+                for p in out_ul_pusch.get("tx_power_curve", [])
+                if isinstance(p, dict) and ("dbm" in p) and ("power" in p)
+            ],
+            "tx_power_curve_pucch": [
+                {"dbm": float(p["dbm"]), "power": float(p["power"])}
+                for p in out_ul_pucch.get("tx_power_curve", [])
                 if isinstance(p, dict) and ("dbm" in p) and ("power" in p)
             ],
             "sleep_power": {
@@ -3090,23 +3619,43 @@ class NR5GSlotSimulator:
                     ),
                 },
             },
+            "measurement_gap_energy": {
+                str(k): float(v)
+                for k, v in out_dl.get("measurement_gap_energy", {}).items()
+            },
         }
 
         meta = {
             "model": model_name,
-            "profile_id": f"DL:{selected_dl.get('id', 'default')}/UL:{selected_ul.get('id', 'default')}",
-            "matched": bool(matched_dl and matched_ul),
+            "profile_id": (
+                f"DL:{selected_dl.get('id', 'default')}"
+                f"/UL-PUSCH:{selected_ul_pusch.get('id', 'default')}"
+                f"/UL-PUCCH:{selected_ul_pucch.get('id', 'default')}"
+            ),
+            "matched": bool(matched_dl and matched_ul_pusch and matched_ul_pucch),
             "inline_override": bool(dl_inline_override or ul_inline_override),
             "context": dict(ctx_dl),
             "dl_profile_id": str(selected_dl.get("id", "default")),
-            "ul_profile_id": str(selected_ul.get("id", "default")),
+            # Backward-compatible UL id points to PUSCH profile.
+            "ul_profile_id": str(selected_ul_pusch.get("id", "default")),
+            "ul_pusch_profile_id": str(selected_ul_pusch.get("id", "default")),
+            "ul_pucch_profile_id": str(selected_ul_pucch.get("id", "default")),
             "dl_matched": bool(matched_dl),
-            "ul_matched": bool(matched_ul),
+            # Backward-compatible UL matched points to PUSCH matched state.
+            "ul_matched": bool(matched_ul_pusch),
+            "ul_pusch_matched": bool(matched_ul_pusch),
+            "ul_pucch_matched": bool(matched_ul_pucch),
             "dl_inline_override": bool(dl_inline_override),
             "ul_inline_override": bool(ul_inline_override),
             "context_dl": dict(ctx_dl),
-            "context_ul": dict(ctx_ul_match),
+            # Backward-compatible UL context points to PUSCH context.
+            "context_ul": dict(ctx_ul_match_pusch),
+            "context_ul_pusch": dict(ctx_ul_match_pusch),
+            "context_ul_pucch": dict(ctx_ul_match_pucch),
             "ul_profile_match_mode": ul_match_mode,
+            "tx": int(tx),
+            "pusch_tx": int(pusch_tx),
+            "pucch_tx": int(pucch_tx),
         }
         return out, meta
 
@@ -3114,8 +3663,12 @@ class NR5GSlotSimulator:
     def _dbm_to_linear(dbm: float) -> float:
         return 10.0 ** (dbm / 10.0)
 
-    def _interpolate_consumption_for_tx_dbm(self, tx_dbm: float) -> float:
-        pts = self.tx_power_curve
+    def _interpolate_consumption_for_tx_dbm(
+        self,
+        tx_dbm: float,
+        curve: Optional[List[Dict[str, Any]]] = None,
+    ) -> float:
+        pts = self.tx_power_curve if curve is None else curve
         if not pts:
             return 0.0
 
@@ -3139,8 +3692,12 @@ class NR5GSlotSimulator:
                 return p1 + alpha * (p2 - p1)
         return float(pts[-1]["power"])
 
-    def _interpolate_consumption_for_tx_dbm_debug(self, tx_dbm: float) -> Tuple[float, str]:
-        pts = self.tx_power_curve
+    def _interpolate_consumption_for_tx_dbm_debug(
+        self,
+        tx_dbm: float,
+        curve: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[float, str]:
+        pts = self.tx_power_curve if curve is None else curve
         if not pts:
             return 0.0, "tx_power_curve empty -> power=0"
 
@@ -3324,6 +3881,8 @@ class NR5GSlotSimulator:
         return False
 
     def _compute_pdcch_monitor_flag(self, slot_idx: int, log: SlotLog) -> bool:
+        if bool(log.mg_active):
+            return False
         # UE monitors PDCCH only on DL-control occasions.
         if not self._slot_has_dl_ctrl(self.slot_type(slot_idx)):
             return False
@@ -3333,7 +3892,8 @@ class NR5GSlotSimulator:
         # CDRX mode: monitor only during DRX Active Time.
         if self.cdrx_cfg.mode == "CDRX":
             return bool(log.drx_active)
-        # GENIE mode: no continuous blind monitoring by default.
+        # GENIE mode: we do not assume continuous blind monitoring.
+        # Monitoring is backfilled only on slots where actual PDCCH is sent.
         return False
 
     def _drx_prepare_slot(self, slot_idx: int, log: SlotLog) -> None:
@@ -3544,7 +4104,10 @@ class NR5GSlotSimulator:
             rb_ratio = rb_used / float(self.ul_rb_count)
             tx_dbm_raw = self.pusch_tx_required_dbm_at_max_rb + (10.0 * math.log10(rb_ratio))
             tx_dbm = min(tx_dbm_raw, self.ue_max_tx_power_dbm)
-            pwr, interp_dbg = self._interpolate_consumption_for_tx_dbm_debug(tx_dbm)
+            pwr, interp_dbg = self._interpolate_consumption_for_tx_dbm_debug(
+                tx_dbm,
+                curve=self.tx_power_curve_pusch,
+            )
             log.ue_tx_power_dbm = tx_dbm
             log.ue_tx_rb = rb_used
             if self.debug_power:
@@ -3558,7 +4121,8 @@ class NR5GSlotSimulator:
                 log.ue_power_debug = (
                     f"PUSCH power={pwr:.3f} | bits={log.pusch_bits}b, rb={rb_used}/{self.ul_rb_count}, "
                     f"bits_per_rb={bits_per_rb:.3f}, ratio={rb_ratio:.6f}, "
-                    f"tx_raw={tx_dbm_raw:.3f}dBm, tx_used={tx_dbm:.3f}dBm{clip_note}, {interp_dbg}"
+                    f"tx_raw={tx_dbm_raw:.3f}dBm, tx_used={tx_dbm:.3f}dBm{clip_note}, "
+                    f"curve=PUSCH(tx={self.ue_power_pusch_tx}), {interp_dbg}"
                 )
             return "PUSCH", pwr
 
@@ -3567,7 +4131,10 @@ class NR5GSlotSimulator:
             rb_ratio = rb_used / float(self.ul_rb_count)
             tx_dbm_raw = self.pucch_tx_required_dbm_at_max_rb + (10.0 * math.log10(rb_ratio))
             tx_dbm = min(tx_dbm_raw, self.ue_max_tx_power_dbm)
-            pwr, interp_dbg = self._interpolate_consumption_for_tx_dbm_debug(tx_dbm)
+            pwr, interp_dbg = self._interpolate_consumption_for_tx_dbm_debug(
+                tx_dbm,
+                curve=self.tx_power_curve_pucch,
+            )
             log.ue_tx_power_dbm = tx_dbm
             log.ue_tx_rb = rb_used
             if self.debug_power:
@@ -3579,7 +4146,8 @@ class NR5GSlotSimulator:
                 log.ue_power_debug = (
                     f"PUCCH power={pwr:.3f} | rb={rb_used}/{self.ul_rb_count}(fixed 1RB), "
                     f"ratio={rb_ratio:.6f}, tx_raw={tx_dbm_raw:.3f}dBm, "
-                    f"tx_used={tx_dbm:.3f}dBm{clip_note}, {interp_dbg}"
+                    f"tx_used={tx_dbm:.3f}dBm{clip_note}, "
+                    f"curve=PUCCH(tx={self.ue_power_pucch_tx}), {interp_dbg}"
                 )
             return "PUCCH", pwr
 
@@ -3844,6 +4412,17 @@ class NR5GSlotSimulator:
         log.ue_active_power = float(pwr)
         self.ue_slot_active_power[slot_idx] = float(pwr)
 
+        if bool(log.mg_active):
+            self.cdrx_sleep_plan = None
+            mg_pwr = 0.0
+            if 0 <= slot_idx < len(self.mg_slot_power):
+                mg_pwr = float(self.mg_slot_power[slot_idx])
+            log.ue_sleep_state = "MG"
+            log.ue_power = mg_pwr
+            self.ue_slot_sleep_state[slot_idx] = "MG"
+            self.ue_slot_total_power[slot_idx] = mg_pwr
+            return
+
         has_activity = bool(log.pdcch_events or log.pdsch_event or log.pusch_event or log.pucch_events)
         if state != "IDLE" or has_activity:
             self.cdrx_sleep_plan = None
@@ -3973,6 +4552,17 @@ class NR5GSlotSimulator:
             log.ue_active_state = state
             log.ue_active_power = pwr
             self.ue_slot_active_power[idx] = pwr
+            if bool(log.mg_active):
+                mg_pwr = float(self.mg_slot_power[idx]) if idx < len(self.mg_slot_power) else 0.0
+                if self.sleep_mode != "CDRX":
+                    self.ue_slot_total_power[idx] = mg_pwr
+                    self.ue_slot_sleep_state[idx] = "MG"
+                    log.ue_sleep_state = "MG"
+                    log.ue_power = mg_pwr
+                elif str(log.ue_sleep_state).upper() == "MG":
+                    log.ue_power = mg_pwr
+                active_flags[idx] = False
+                continue
             if self.sleep_mode != "CDRX":
                 self.ue_slot_total_power[idx] = pwr
                 self.ue_slot_sleep_state[idx] = "ACTIVE"
@@ -4000,11 +4590,15 @@ class NR5GSlotSimulator:
             # Build idle intervals and assign sleep state (GENIE/NO_CDRX behavior).
             i = 0
             while i < self.num_slots:
-                if active_flags[i]:
+                if active_flags[i] or bool(self.logs[i].mg_active):
                     i += 1
                     continue
                 j = i
-                while j + 1 < self.num_slots and (not active_flags[j + 1]):
+                while (
+                    j + 1 < self.num_slots
+                    and (not active_flags[j + 1])
+                    and (not bool(self.logs[j + 1].mg_active))
+                ):
                     j += 1
 
                 duration_slots = j - i + 1
@@ -4115,6 +4709,8 @@ class NR5GSlotSimulator:
         self, start_slot: int, direction: str, required_bits: int
     ) -> Optional[int]:
         for s in range(start_slot, self.num_slots):
+            if self._is_measurement_gap_slot(s):
+                continue
             st = self.slot_type(s)
             if direction == "DL":
                 if s in self.scheduled_pdsch:
@@ -4132,6 +4728,8 @@ class NR5GSlotSimulator:
 
     def _find_next_slot_for_pucch(self, start_slot: int) -> Optional[int]:
         for s in range(start_slot, self.num_slots):
+            if self._is_measurement_gap_slot(s):
+                continue
             st = self.slot_type(s)
             if self._slot_has_ul_ctrl(st):
                 return s
@@ -4139,6 +4737,8 @@ class NR5GSlotSimulator:
 
     def _find_next_slot_for_dl_ctrl(self, start_slot: int) -> Optional[int]:
         for s in range(max(0, start_slot), self.num_slots):
+            if self._is_measurement_gap_slot(s):
+                continue
             st = self.slot_type(s)
             if self._slot_has_dl_ctrl(st):
                 return s
@@ -4521,11 +5121,61 @@ class NR5GSlotSimulator:
             ):
                 self.ul_sr_pending = True
 
+    def _prepare_measurement_gap_slot(self, slot_idx: int, log: SlotLog) -> None:
+        if not self._is_measurement_gap_slot(slot_idx):
+            log.mg_active = False
+            log.mg_ids = []
+            return
+
+        log.mg_active = True
+        ids = self.mg_slot_cfg_ids[slot_idx] if 0 <= slot_idx < len(self.mg_slot_cfg_ids) else []
+        log.mg_ids = list(ids)
+
+        # MG rule: UE cannot TX/RX in gap. If any PHY operation was pre-placed on this slot,
+        # push it to the next valid slot to minimize impact.
+        pdsch_pkt = self.scheduled_pdsch.pop(slot_idx, None)
+        if pdsch_pkt is not None:
+            target = self._find_next_slot_for_data(slot_idx + 1, "DL", pdsch_pkt.bits)
+            if target is None:
+                self.dl_retx_wait.append(pdsch_pkt)
+                log.notes.append(f"MG active: DL p{pdsch_pkt.packet_id} delayed(no slot)")
+            else:
+                self.scheduled_pdsch[target] = pdsch_pkt
+                log.notes.append(
+                    f"MG active: move DL p{pdsch_pkt.packet_id} slot{slot_idx}->slot{target}"
+                )
+
+        pusch_pkt = self.scheduled_pusch.pop(slot_idx, None)
+        if pusch_pkt is not None:
+            target = self._find_next_slot_for_data(slot_idx + 1, "UL", max(1, pusch_pkt.bits))
+            if target is None:
+                self.ul_retx_wait.append(pusch_pkt)
+                log.notes.append(f"MG active: UL p{pusch_pkt.packet_id} delayed(no slot)")
+            else:
+                self.scheduled_pusch[target] = pusch_pkt
+                log.notes.append(
+                    f"MG active: move UL p{pusch_pkt.packet_id} slot{slot_idx}->slot{target}"
+                )
+
+        fbs = self.scheduled_pucch.pop(slot_idx, [])
+        if fbs:
+            next_fb = self._find_next_slot_for_pucch(slot_idx + 1)
+            if next_fb is None:
+                log.notes.append("MG active: PUCCH feedback dropped(no future UL ctrl slot)")
+            else:
+                self.scheduled_pucch.setdefault(next_fb, []).extend(fbs)
+                log.notes.append(
+                    f"MG active: move PUCCH feedback slot{slot_idx}->slot{next_fb}"
+                )
+
     def _schedule_with_pdcch(self, slot_idx: int, log: SlotLog) -> None:
+        if bool(log.mg_active):
+            return
         st = self.slot_type(slot_idx)
         if not self._slot_has_dl_ctrl(st):
             return
-        if not bool(log.pdcch_monitor):
+        genie_free_sched = (self.sleep_mode == "GENIE") and (self.cdrx_cfg.mode != "CDRX")
+        if (not genie_free_sched) and (not bool(log.pdcch_monitor)):
             if self.cdrx_cfg.mode == "CDRX" and (not bool(log.drx_active)):
                 self.drx_skip_pdcch_slots += 1
                 log.notes.append("DRX inactive: skip PDCCH monitoring")
@@ -4856,6 +5506,8 @@ class NR5GSlotSimulator:
                 log.notes.append("UL DATA grant delayed(no free UL HARQ process)")
 
     def _process_sr(self, slot_idx: int, log: SlotLog) -> None:
+        if bool(log.mg_active):
+            return
         if self.ul_scheduling_mode != "SR":
             return
         if (
@@ -4893,6 +5545,8 @@ class NR5GSlotSimulator:
                 log.pucch_events.append("SR")
 
     def _process_harq_feedback(self, slot_idx: int, log: SlotLog) -> None:
+        if bool(log.mg_active):
+            return
         feedbacks = self.scheduled_pucch.pop(slot_idx, [])
         if not feedbacks:
             return
@@ -4937,6 +5591,8 @@ class NR5GSlotSimulator:
                 log.pucch_events.append(f"HARQ p{p.packet_id} ACK")
 
     def _transmit_dl(self, slot_idx: int, log: SlotLog) -> None:
+        if bool(log.mg_active):
+            return
         p = self.scheduled_pdsch.pop(slot_idx, None)
         if p is None:
             return
@@ -4996,6 +5652,8 @@ class NR5GSlotSimulator:
         )
 
     def _transmit_ul(self, slot_idx: int, log: SlotLog) -> None:
+        if bool(log.mg_active):
+            return
         p = self.scheduled_pusch.pop(slot_idx, None)
         if p is None:
             return
@@ -5100,12 +5758,16 @@ class NR5GSlotSimulator:
             self._traffic_arrivals(slot_idx, log)
             self._apply_pending_drx_mac_ce(slot_idx, log)
             self._drx_prepare_slot(slot_idx, log)
+            self._prepare_measurement_gap_slot(slot_idx, log)
             self._process_harq_feedback(slot_idx, log)
             self._process_sr(slot_idx, log)
             if self.cdrx_cfg.mode == "CDRX":
                 log.drx_active = self._is_drx_active_slot(slot_idx)
             log.pdcch_monitor = self._compute_pdcch_monitor_flag(slot_idx, log)
             self._schedule_with_pdcch(slot_idx, log)
+            if self.sleep_mode == "GENIE":
+                # In GENIE mode, monitor only when actual PDCCH exists in this slot.
+                log.pdcch_monitor = bool(log.pdcch_events)
             self._transmit_dl(slot_idx, log)
             self._transmit_ul(slot_idx, log)
             if self.sleep_mode == "CDRX":
@@ -5176,7 +5838,7 @@ class NR5GSlotSimulator:
         print(f"SCS: {self.scs_khz} kHz (slot={self.slot_length_ms} ms)")
         print(
             f"Bandwidth DL/UL: {self.dl_bandwidth_mhz}/{self.ul_bandwidth_mhz} MHz, "
-            f"RB DL/UL={self.dl_rb_count}/{self.ul_rb_count}"
+            f"{self._rb_summary_text()}"
         )
         print(
             f"Simulation time: requested={self.requested_simulation_time_ms:.3f}ms, "
@@ -5262,6 +5924,21 @@ class NR5GSlotSimulator:
                         f"offset_us={r.offset_us}"
                     )
             print(f"SR opportunities in window: {len(self.sr_opportunity_slots)}")
+        if self.measurement_gaps:
+            mg_slots = sum(1 for v in self.mg_slot_active if v)
+            print(
+                f"Measurement Gaps: {len(self.measurement_gaps)} config(s), "
+                f"active_slots={mg_slots}"
+            )
+            for mg in self.measurement_gaps:
+                print(
+                    f"  - {mg.mg_id}: gapOffset={mg.gap_offset_slots}, "
+                    f"mgl={self._ms_fraction_to_token(mg.mgl_ms)}, "
+                    f"mgrp={self._ms_fraction_to_token(mg.mgrp_ms)}, "
+                    f"mgta={self._ms_fraction_to_token(mg.mgta_ms)}"
+                )
+        else:
+            print("Measurement Gaps: OFF")
         if self.cdrx_cfg.mode == "CDRX":
             print(f"PDCCH skipped by DRX inactive slots: {self.drx_skip_pdcch_slots}")
         print(
@@ -5275,7 +5952,8 @@ class NR5GSlotSimulator:
             "UE power profile: "
             f"model={self.ue_power_model_name}, "
             f"DL={self.ue_power_dl_profile_id}({'YES' if self.ue_power_dl_profile_matched else 'NO'}), "
-            f"UL={self.ue_power_ul_profile_id}({'YES' if self.ue_power_ul_profile_matched else 'NO'}), "
+            f"UL-PUSCH={self.ue_power_ul_pusch_profile_id}({'YES' if self.ue_power_ul_pusch_profile_matched else 'NO'}), "
+            f"UL-PUCCH={self.ue_power_ul_pucch_profile_id}({'YES' if self.ue_power_ul_pucch_profile_matched else 'NO'}), "
             f"UL-match={self.ue_power_ul_profile_match_mode}"
         )
         print(
@@ -5297,6 +5975,12 @@ class NR5GSlotSimulator:
             f"{ul_ctx.get('ue_max_ul_bandwidth_mhz', '-')}MHz, "
             f"OpBW_DL/UL={ul_ctx.get('operating_dl_bandwidth_mhz', '-')}/"
             f"{ul_ctx.get('operating_ul_bandwidth_mhz', '-')}MHz"
+        )
+        print(
+            "  UL Tx split: "
+            f"base_tx={self.ue_power_tx}, "
+            f"pusch_tx={self.ue_power_pusch_tx}, "
+            f"pucch_tx={self.ue_power_pucch_tx}"
         )
         if self.ue_power_dl_inline_override or self.ue_power_ul_inline_override:
             print(
@@ -5396,6 +6080,7 @@ class NR5GSlotSimulator:
             "LIGHT": 0.0,
             "MICRO": 0.0,
             "TRANSITION": 0.0,
+            "MG": 0.0,
         }
 
         for log in self.logs:
@@ -5416,11 +6101,13 @@ class NR5GSlotSimulator:
         out["SLEEP_LIGHT"] = sleep_energy["LIGHT"]
         out["SLEEP_MICRO"] = sleep_energy["MICRO"]
         out["SLEEP_TRANSITION"] = sleep_energy["TRANSITION"]
+        out["MG"] = sleep_energy["MG"]
         out["SLEEP_TOTAL"] = (
             sleep_energy["DEEP"]
             + sleep_energy["LIGHT"]
             + sleep_energy["MICRO"]
             + sleep_energy["TRANSITION"]
+            + sleep_energy["MG"]
         )
         out["DL_COMBINED"] = (
             active_energy["PDCCH"] + active_energy["PDSCH"] + active_energy["PDCCH+PDSCH"]
@@ -5443,6 +6130,7 @@ class NR5GSlotSimulator:
         sleep_light_e = pwr["SLEEP_LIGHT"]
         sleep_micro_e = pwr["SLEEP_MICRO"]
         sleep_transition_e = pwr["SLEEP_TRANSITION"]
+        mg_e = pwr["MG"]
         sleep_total_e = pwr["SLEEP_TOTAL"]
 
         def _avg_power(energy: float) -> float:
@@ -5472,6 +6160,7 @@ class NR5GSlotSimulator:
             f"  Sleep-Transition {sleep_transition_e:10.3f}    "
             f"{_avg_power(sleep_transition_e):10.3f}"
         )
+        print(f"  MG               {mg_e:10.3f}    {_avg_power(mg_e):10.3f}")
         print("  -----------------------------------------------")
         print("  Group Totals         Energy        AvgPower")
         print("  -----------------------------------------------")
@@ -5503,6 +6192,9 @@ class NR5GSlotSimulator:
                 print(f"  ARR_DL : {', '.join(log.arrival_dl_flows)}")
             if log.arrival_ul_flows:
                 print(f"  ARR_UL : {', '.join(log.arrival_ul_flows)}")
+            if log.mg_active:
+                mg_lbl = ",".join(log.mg_ids) if log.mg_ids else "-"
+                print(f"  MG     : ACTIVE ({mg_lbl})")
             if log.pdcch_events:
                 print(f"  PDCCH  : {'; '.join(log.pdcch_events)}")
             elif log.pdcch_monitor:
@@ -5540,6 +6232,8 @@ class NR5GSlotSimulator:
                     "arrival_ul_bits",
                     "arrival_dl_flows",
                     "arrival_ul_flows",
+                    "mg_active",
+                    "mg_ids",
                     "pdcch_monitor",
                     "pdcch_events",
                     "pdsch_event",
@@ -5576,6 +6270,8 @@ class NR5GSlotSimulator:
                         log.arrival_ul_bits,
                         "|".join(log.arrival_dl_flows),
                         "|".join(log.arrival_ul_flows),
+                        str(bool(log.mg_active)),
+                        "|".join(log.mg_ids),
                         str(bool(log.pdcch_monitor)),
                         "|".join(log.pdcch_events),
                         log.pdsch_event or "",
@@ -5649,6 +6345,7 @@ class NR5GSlotSimulator:
         if limit <= 0:
             return
 
+        has_mg_visual = bool(self.measurement_gaps)
         row_y = {
             "DRX": -1.0,
             "PUCCH": 0.0,
@@ -5658,6 +6355,8 @@ class NR5GSlotSimulator:
             "ARR_UL": 5.92,
             "ARR_DL": 6.20,
         }
+        if has_mg_visual:
+            row_y["MG"] = -1.82
         row_color = {
             "PDCCH": "#f4a261",
             "PDSCH": "#2a9d8f",
@@ -5677,6 +6376,10 @@ class NR5GSlotSimulator:
             "LIGHT": "#c3f0ca",
             "DEEP": "#95d5b2",
             "TRANSITION": "#c7c7c7",
+        }
+        mg_color = {
+            "ACTIVE": "#d8efff",
+            "INACTIVE": "#ffffff",
         }
         timer_rows: List[Dict[str, Any]] = [
             {"key": "T_ON", "label": "ON_DURATION", "source": "attr", "attr": "drx_on_remain"},
@@ -5750,7 +6453,8 @@ class NR5GSlotSimulator:
                     },
                 ]
             )
-        timer_top = row_y["DRX"] - 0.38
+        timer_anchor_key = "MG" if has_mg_visual else "DRX"
+        timer_top = row_y[timer_anchor_key] - 0.38
         timer_step = 0.22
         for i, tr in enumerate(timer_rows):
             row_y[str(tr["key"])] = timer_top - (i * timer_step)
@@ -5775,7 +6479,7 @@ class NR5GSlotSimulator:
         channel_box_h = 0.5
         channel_box_yoff = 0.25
         fig_w = max(14.0, min(42.0, 6.0 + 0.16 * limit))
-        fig_h = 9.0
+        fig_h = 9.4
         fig, ax = plt.subplots(figsize=(fig_w, fig_h), constrained_layout=True)
 
         # Duplex slot-pattern strip and SR markers.
@@ -5846,6 +6550,57 @@ class NR5GSlotSimulator:
                         },
                     )
                     last_sr_label_x = x_mid
+
+        if self.measurement_gaps:
+            # Draw one bidirectional-arrow marker per contiguous MG region on slot strip.
+            mg_arrow_y = pattern_y + pattern_h + 0.108
+            mg_label_y = mg_arrow_y + 0.020
+            mg_col = "#0077b6"
+
+            slot = start_slot
+            while slot < end_slot:
+                if not self._is_measurement_gap_slot(slot):
+                    slot += 1
+                    continue
+                seg_start = slot
+                while slot < end_slot and self._is_measurement_gap_slot(slot):
+                    slot += 1
+                seg_end = slot - 1
+
+                x_start = (seg_start - start_slot) * slot_w
+                x_end = ((seg_end - start_slot) + 1) * slot_w
+                seg_w = max(slot_w, x_end - x_start)
+                pad = min(max(slot_w * 0.08, 0.015), seg_w * 0.12)
+                xa = x_start + pad
+                xb = x_end - pad
+                ax.annotate(
+                    "",
+                    xy=(xb, mg_arrow_y),
+                    xytext=(xa, mg_arrow_y),
+                    arrowprops={
+                        "arrowstyle": "<->",
+                        "color": mg_col,
+                        "lw": 1.1,
+                        "alpha": 0.92,
+                    },
+                    zorder=4,
+                )
+                ax.text(
+                    (x_start + x_end) * 0.5,
+                    mg_label_y,
+                    "MG",
+                    fontsize=6,
+                    color=mg_col,
+                    ha="center",
+                    va="bottom",
+                    zorder=5,
+                    bbox={
+                        "facecolor": "white",
+                        "edgecolor": "none",
+                        "alpha": 0.72,
+                        "pad": 0.12,
+                    },
+                )
 
         # DRX timer rows with per-slot values.
         if self.debug_graphic_show_drx_timers:
@@ -6232,6 +6987,9 @@ class NR5GSlotSimulator:
             s = str(raw).upper()
             if s in {"ACTIVE", "MICRO", "LIGHT", "DEEP"}:
                 return s
+            if s == "MG":
+                # MG visualization is handled on dedicated MG row.
+                return "ACTIVE"
             if s == "TRANSITION" or s.endswith("_SLEEP_TRANSITION") or s.endswith("_TRANSITION"):
                 return "TRANSITION"
             return "ACTIVE"
@@ -6240,6 +6998,8 @@ class NR5GSlotSimulator:
             s = str(raw).upper()
             if s in {"MICRO", "LIGHT", "DEEP"}:
                 return s.title()
+            if s == "MG":
+                return "MG"
             if s == "TRANSITION":
                 return "Transition"
             if s.endswith("_SLEEP_TRANSITION"):
@@ -6329,6 +7089,81 @@ class NR5GSlotSimulator:
                     zorder=3,
                 )
             cur = nxt
+
+        # Measurement-gap row (top line=MG active, bottom line=MG inactive).
+        if has_mg_visual:
+            mg_box_h = sleep_box_h
+            mg_box_yoff = sleep_box_yoff
+            for slot in range(start_slot, end_slot):
+                local_slot = slot - start_slot
+                x0 = local_slot * slot_w
+                mg_on = self._is_measurement_gap_slot(slot)
+                face = mg_color["ACTIVE"] if mg_on else mg_color["INACTIVE"]
+                ax.add_patch(
+                    Rectangle(
+                        (x0, row_y["MG"] + mg_box_yoff),
+                        slot_w,
+                        mg_box_h,
+                        facecolor=face,
+                        edgecolor="#cfd4da",
+                        linewidth=0.5,
+                        zorder=1,
+                    )
+                )
+
+            mg_y_top = row_y["MG"] + mg_box_yoff + (mg_box_h * 0.83)
+            mg_y_bottom = row_y["MG"] + mg_box_yoff + (mg_box_h * 0.17)
+            mg_line_color = "#0b7285"
+
+            def _mg_line_y(slot_idx: int) -> float:
+                return mg_y_top if self._is_measurement_gap_slot(slot_idx) else mg_y_bottom
+
+            for slot in range(start_slot, end_slot):
+                local_slot = slot - start_slot
+                x0 = local_slot * slot_w
+                x1 = x0 + slot_w
+                y_cur = _mg_line_y(slot)
+                ax.plot(
+                    [x0, x1],
+                    [y_cur, y_cur],
+                    color=mg_line_color,
+                    lw=1.05,
+                    alpha=0.95,
+                    zorder=4,
+                )
+                if slot + 1 < end_slot:
+                    y_next = _mg_line_y(slot + 1)
+                    if abs(y_next - y_cur) > 1e-12:
+                        ax.plot(
+                            [x1, x1],
+                            [min(y_cur, y_next), max(y_cur, y_next)],
+                            color=mg_line_color,
+                            lw=1.05,
+                            alpha=0.95,
+                            zorder=4,
+                        )
+
+            # MG labels by contiguous segment.
+            cur_mg = start_slot
+            while cur_mg < end_slot:
+                if not self._is_measurement_gap_slot(cur_mg):
+                    cur_mg += 1
+                    continue
+                nxt_mg = cur_mg + 1
+                while nxt_mg < end_slot and self._is_measurement_gap_slot(nxt_mg):
+                    nxt_mg += 1
+                x_mid = ((cur_mg - start_slot) + (nxt_mg - start_slot)) * 0.5 * slot_w
+                ax.text(
+                    x_mid,
+                    row_y["MG"] + mg_box_yoff + (mg_box_h * 0.5),
+                    "MG",
+                    fontsize=6.4,
+                    color="#2d2d2d",
+                    ha="center",
+                    va="center",
+                    zorder=3,
+                )
+                cur_mg = nxt_mg
 
         # Top arrival arrows for DL/UL input traffic at exact arrival time (us-level on axis).
         dl_in_count = 0
@@ -6540,6 +7375,8 @@ class NR5GSlotSimulator:
         tick_pairs: List[Tuple[float, str]] = []
         for tr in timer_rows:
             tick_pairs.append((row_y[str(tr["key"])], str(tr["label"])))
+        if has_mg_visual:
+            tick_pairs.append((row_y["MG"] + 0.25, "MG"))
         tick_pairs.extend(
             [
                 (-0.5, "DRX"),
@@ -6603,19 +7440,6 @@ class NR5GSlotSimulator:
             Rectangle((0, 0), 1, 1, facecolor=row_color["PUCCH"], edgecolor="#4a4a4a"),
             Line2D([0], [0], color="#2f3e46", lw=1.2),
             Line2D([0], [0], color="#2f3e46", lw=1.2),
-            Rectangle((0, 0), 1, 1, facecolor=sleep_color["MICRO"], edgecolor="#4a4a4a"),
-            Rectangle((0, 0), 1, 1, facecolor=sleep_color["LIGHT"], edgecolor="#4a4a4a"),
-            Rectangle((0, 0), 1, 1, facecolor=sleep_color["DEEP"], edgecolor="#4a4a4a"),
-            Rectangle((0, 0), 1, 1, facecolor=sleep_color["TRANSITION"], edgecolor="#4a4a4a"),
-            Line2D([0], [0], color="#bc6c25", lw=1.2, label="PDCCH->PDSCH"),
-            Line2D([0], [0], color="#1d3557", lw=1.2, label="PDCCH->PUSCH"),
-            Line2D([0], [0], color="#d62828", lw=1.2, label="PDSCH->PUCCH"),
-            Line2D([0], [0], color="#9d0208", lw=1.2, linestyle="dashed", label="DL NACK->PDCCH"),
-            Line2D([0], [0], color="#023e8a", lw=1.2, linestyle="dashed", label="UL NACK->PDCCH"),
-            Line2D([0], [0], color="#6a4c93", lw=1.2, label="SR->UL PDCCH"),
-            Line2D([0], [0], color="#2a9d8f", lw=1.2, label="BSR->UL PDCCH"),
-            Line2D([0], [0], color="#c1121f", lw=1.2, label="ARR_DL->done"),
-            Line2D([0], [0], color="#005f73", lw=1.2, label="ARR_UL->done"),
         ]
         legend_labels = [
             "PDCCH used",
@@ -6625,20 +7449,67 @@ class NR5GSlotSimulator:
             "PUCCH used",
             "DRX Active (top line)",
             "DRX Inactive (bottom line)",
-            "Sleep MICRO",
-            "Sleep LIGHT",
-            "Sleep DEEP",
-            "Sleep Transition",
-            "PDCCH->PDSCH",
-            "PDCCH->PUSCH",
-            "PDSCH->PUCCH(HARQ)",
-            "PUCCH NACK->PDCCH(RETX)",
-            "PUSCH NACK->PDCCH(RETX)",
-            "SR->UL PDCCH",
-            "BSR->UL PDCCH",
-            "Burst latency DL",
-            "Burst latency UL",
         ]
+        if has_mg_visual:
+            legend_handles.extend(
+                [
+                    Line2D([0], [0], color="#0b7285", lw=1.2),
+                    Line2D([0], [0], color="#0b7285", lw=1.2),
+                ]
+            )
+            legend_labels.extend(
+                [
+                    "MG Active (top line)",
+                    "MG Inactive (bottom line)",
+                ]
+            )
+        legend_handles.extend(
+            [
+                Rectangle((0, 0), 1, 1, facecolor=sleep_color["MICRO"], edgecolor="#4a4a4a"),
+                Rectangle((0, 0), 1, 1, facecolor=sleep_color["LIGHT"], edgecolor="#4a4a4a"),
+                Rectangle((0, 0), 1, 1, facecolor=sleep_color["DEEP"], edgecolor="#4a4a4a"),
+                Rectangle((0, 0), 1, 1, facecolor=sleep_color["TRANSITION"], edgecolor="#4a4a4a"),
+            ]
+        )
+        legend_labels.extend(
+            [
+                "Sleep MICRO",
+                "Sleep LIGHT",
+                "Sleep DEEP",
+                "Sleep Transition",
+            ]
+        )
+        if has_mg_visual:
+            legend_handles.append(
+                Rectangle((0, 0), 1, 1, facecolor=mg_color["ACTIVE"], edgecolor="#4a4a4a")
+            )
+            legend_labels.append("MG Slot")
+        legend_handles.extend(
+            [
+                Line2D([0], [0], color="#bc6c25", lw=1.2, label="PDCCH->PDSCH"),
+                Line2D([0], [0], color="#1d3557", lw=1.2, label="PDCCH->PUSCH"),
+                Line2D([0], [0], color="#d62828", lw=1.2, label="PDSCH->PUCCH"),
+                Line2D([0], [0], color="#9d0208", lw=1.2, linestyle="dashed", label="DL NACK->PDCCH"),
+                Line2D([0], [0], color="#023e8a", lw=1.2, linestyle="dashed", label="UL NACK->PDCCH"),
+                Line2D([0], [0], color="#6a4c93", lw=1.2, label="SR->UL PDCCH"),
+                Line2D([0], [0], color="#2a9d8f", lw=1.2, label="BSR->UL PDCCH"),
+                Line2D([0], [0], color="#c1121f", lw=1.2, label="ARR_DL->done"),
+                Line2D([0], [0], color="#005f73", lw=1.2, label="ARR_UL->done"),
+            ]
+        )
+        legend_labels.extend(
+            [
+                "PDCCH->PDSCH",
+                "PDCCH->PUSCH",
+                "PDSCH->PUCCH(HARQ)",
+                "PUCCH NACK->PDCCH(RETX)",
+                "PUSCH NACK->PDCCH(RETX)",
+                "SR->UL PDCCH",
+                "BSR->UL PDCCH",
+                "Burst latency DL",
+                "Burst latency UL",
+            ]
+        )
         ax.legend(
             legend_handles,
             legend_labels,
@@ -6704,12 +7575,20 @@ def _randomize_offsets_for_case(case_cfg: Dict, rng: random.Random, offset_align
         f["offset_us"] = int(rng.randrange(p))
 
 
-def _make_timestamped_run_dir(base_dir: Path) -> Path:
+def _sanitize_run_name_token(raw: str) -> str:
+    token = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw).strip())
+    token = token.strip("._-")
+    return token or "run"
+
+
+def _make_timestamped_run_dir(base_dir: Path, config_name: Optional[str] = None) -> Path:
     base_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    suffix = _sanitize_run_name_token(config_name) if config_name else ""
+    base_name = f"{ts}_{suffix}" if suffix else ts
     idx = 0
     while True:
-        run_dir = base_dir / ts if idx == 0 else base_dir / f"{ts}_{idx:02d}"
+        run_dir = base_dir / base_name if idx == 0 else base_dir / f"{base_name}_{idx:02d}"
         try:
             run_dir.mkdir(parents=True, exist_ok=False)
             return run_dir
@@ -6752,7 +7631,7 @@ def _single_case_summary_lines(sim: NR5GSlotSimulator) -> List[str]:
         + (
             f"SCS={sim.scs_khz}kHz "
             f"BW_DL/UL={sim.dl_bandwidth_mhz}/{sim.ul_bandwidth_mhz}MHz "
-            f"RB_DL/UL={sim.dl_rb_count}/{sim.ul_rb_count}"
+            f"{sim._rb_summary_text().replace('RB DL/UL=', 'RB_DL/UL=')}"
         )
     )
     lines.append(
@@ -6760,12 +7639,20 @@ def _single_case_summary_lines(sim: NR5GSlotSimulator) -> List[str]:
         f"MCS/Layers DL={sim.dl_mcs}(table{sim.dl_mcs_table})/{sim.dl_layers} "
         f"UL={sim.ul_mcs}(table{sim.ul_mcs_table})/{sim.ul_layers}"
     )
+    if sim.measurement_gaps:
+        mg_slots = sum(1 for v in sim.mg_slot_active if v)
+        lines.append(
+            f"Measurement gaps={len(sim.measurement_gaps)} config(s), active_slots={mg_slots}"
+        )
+    else:
+        lines.append("Measurement gaps=OFF")
     dl_ctx = sim.ue_power_profile_context_dl
     ul_ctx = sim.ue_power_profile_context_ul
     lines.append(
         f"UE power profile: model={sim.ue_power_model_name}, "
         f"DL={sim.ue_power_dl_profile_id}({'YES' if sim.ue_power_dl_profile_matched else 'NO'}), "
-        f"UL={sim.ue_power_ul_profile_id}({'YES' if sim.ue_power_ul_profile_matched else 'NO'}), "
+        f"UL-PUSCH={sim.ue_power_ul_pusch_profile_id}({'YES' if sim.ue_power_ul_pusch_profile_matched else 'NO'}), "
+        f"UL-PUCCH={sim.ue_power_ul_pucch_profile_id}({'YES' if sim.ue_power_ul_pucch_profile_matched else 'NO'}), "
         f"UL-match={sim.ue_power_ul_profile_match_mode}"
     )
     lines.append(
@@ -6787,6 +7674,12 @@ def _single_case_summary_lines(sim: NR5GSlotSimulator) -> List[str]:
         f"{ul_ctx.get('ue_max_ul_bandwidth_mhz', '-')}MHz, "
         f"OpBW_DL/UL={ul_ctx.get('operating_dl_bandwidth_mhz', '-')}/"
         f"{ul_ctx.get('operating_ul_bandwidth_mhz', '-')}MHz"
+    )
+    lines.append(
+        "  UL Tx split: "
+        f"base_tx={sim.ue_power_tx}, "
+        f"pusch_tx={sim.ue_power_pusch_tx}, "
+        f"pucch_tx={sim.ue_power_pucch_tx}"
     )
     lines.append(
         f"UE average power={sim.ue_avg_power:.3f} "
@@ -6859,6 +7752,7 @@ def run_multi_case(
         "SLEEP_LIGHT",
         "SLEEP_MICRO",
         "SLEEP_TRANSITION",
+        "MG",
         "SLEEP_TOTAL",
     ]
     power_avg_by_case: Dict[str, List[float]] = {k: [] for k in power_keys}
@@ -7003,6 +7897,7 @@ def run_multi_case(
         ("SLEEP_LIGHT", "Sleep-Light"),
         ("SLEEP_MICRO", "Sleep-Micro"),
         ("SLEEP_TRANSITION", "Sleep-Transition"),
+        ("MG", "MG"),
     ]
     total_name_map = [
         ("DL_COMBINED", "DL (PDCCH+PDSCH)"),
@@ -7096,6 +7991,10 @@ def load_config(path: Optional[Path]) -> Dict:
                 "sr_config_mode": "MANUAL",
                 "align_flow_id": "",
                 "resources": [],
+            },
+            "measurement_gaps": {
+                "mg_config_mode": "MANUAL",
+                "configs": [],
             },
             "sleep_mode": "GENIE",
             "cdrx": {
@@ -7252,13 +8151,13 @@ def main() -> None:
         "--csv",
         type=str,
         default=None,
-        help="Optional extra export path for slot timeline CSV (run-specific CSV is always saved under out/<run_ts>/).",
+        help="Optional extra export path for slot timeline CSV (run-specific CSV is always saved under out/<run_ts>_<config_name>/).",
     )
     parser.add_argument(
         "--plot",
         type=str,
         default="out/timeline_graphic.png",
-        help="Optional extra export path for graphic timeline PNG (run-specific graphic is always saved under out/<run_ts>/). Use --no-plot to disable plotting.",
+        help="Optional extra export path for graphic timeline PNG (run-specific graphic is always saved under out/<run_ts>_<config_name>/). Use --no-plot to disable plotting.",
     )
     parser.add_argument(
         "--plot-slots",
@@ -7320,7 +8219,8 @@ def main() -> None:
     detail_case_start = int(cfg.get("detail_case_start", 1))
     detail_case_end = int(cfg.get("detail_case_end", 1))
 
-    run_dir = _make_timestamped_run_dir(Path("out"))
+    config_stem = Path(args.config).stem if args.config else "default_config"
+    run_dir = _make_timestamped_run_dir(Path("out"), config_stem)
     print(f"Run output directory: {run_dir}")
     run_mode = "multi-case" if num_cases > 1 else "single-case"
     _write_json(

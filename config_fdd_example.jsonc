@@ -9,6 +9,9 @@
   "bandwidth_mhz": 40,
   "dl_bandwidth_mhz": 40,
   "ul_bandwidth_mhz": 40,
+  // Optional RB caps (if omitted, BW-max RB is used)
+  // "dl_max_rb": 100,
+  // "ul_max_rb": 100,
   "simulation_time_ms": 1000,
   "plot_slots_per_figure": 80,
   "export_cdf_graph": true,
@@ -91,6 +94,8 @@
   "ue_power_model": {
     "model": "3GPP_6GR",
     "fr": "FR1",
+    // "pusch_tx": 2,              // optional, default=tx(ul_layers if tx omitted)
+    // "pucch_tx": 1,              // optional, default=tx
     "ue_max_dl_bandwidth_mhz": 100,
     "ue_max_ul_bandwidth_mhz": 100,
     "ul_profile_match_mode": "IGNORE_BW",
@@ -117,5 +122,6 @@
     "show_all_harq_timers": false
   }
 }
+
 
 

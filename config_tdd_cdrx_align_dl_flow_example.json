@@ -101,6 +101,8 @@
     "ue_power_model": {
         "model": "3GPP_6GR",
         "fr": "FR1",
+        "pusch_tx": 2,
+        "pucch_tx": 1,
         "ue_max_dl_bandwidth_mhz": 100,
         "ue_max_ul_bandwidth_mhz": 100,
         "ul_profile_match_mode": "IGNORE_BW",

@@ -9,6 +9,9 @@
   "bandwidth_mhz": 100,            // common fallback BW
   "dl_bandwidth_mhz": 100,         // DL BW
   "ul_bandwidth_mhz": 100,         // UL BW
+  // Optional RB caps (if omitted, BW-max RB is used)
+  // "dl_max_rb": 200,
+  // "ul_max_rb": 120,
   "simulation_time_ms": 1000,
   "plot_slots_per_figure": 80,
   "export_cdf_graph": true,        // export cdf_summary.png
@@ -96,6 +99,8 @@
     "model": "3GPP_6GR",
     "fr": "FR1",
     // "tx": 2,                    // optional, default=ul_layers
+    // "pusch_tx": 2,              // optional, default=tx
+    // "pucch_tx": 1,              // optional, default=tx
     // "rx": 4,                    // optional, default=dl_layers
     "ue_max_dl_bandwidth_mhz": 100,
     "ue_max_ul_bandwidth_mhz": 100,
@@ -123,5 +128,6 @@
     "show_all_harq_timers": false
   }
 }
+
 
 
